@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>方正科技 600601 · 做T盯盘</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23151d29'/%3E%3Ctext x='32' y='44' font-size='36' font-family='Arial' font-weight='bold' text-anchor='middle' fill='%23f0b90b'%3ET%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">T</div>
+      <div>
+        <h1>方正科技 <span class="code">600601</span></h1>
+        <p class="sub">本地做T盯盘 · 参考买卖点</p>
+      </div>
+    </div>
+    <div class="status-area">
+      <span id="statusPill" class="pill pill-loading"><i class="dot"></i><span id="statusLabel">加载中</span></span>
+      <div class="timestamps">
+        <span>行情时间：<b id="quoteTime">--</b></span>
+        <span>拉取时间：<b id="fetchTime">--</b></span>
+      </div>
+    </div>
+  </header>
+
+  <div id="banner" class="banner hidden" role="alert"></div>
+
+  <main class="layout">
+    <section class="col-main">
+      <!-- 实时价格 -->
+      <div class="card quote-card">
+        <div class="quote-top">
+          <div class="price-block">
+            <div id="price" class="price">--</div>
+            <div class="change-block">
+              <span id="change">--</span>
+              <span id="changePct" class="pct">--</span>
+            </div>
+          </div>
+          <div class="quote-brief">
+            <div><span>今开</span><b id="qOpen">--</b></div>
+            <div><span>昨收</span><b id="qPreClose">--</b></div>
+            <div><span>最高</span><b id="qHigh">--</b></div>
+            <div><span>最低</span><b id="qLow">--</b></div>
+          </div>
+        </div>
+        <div class="quote-meta">
+          <span>数据来源：<b id="qSource">--</b></span>
+          <span id="statusDetail" class="muted">--</span>
+        </div>
+      </div>
+
+      <!-- 当前操作建议 -->
+      <div id="recCard" class="card rec-card rec-neutral">
+        <div class="card-head">
+          <h2>当前操作参考</h2>
+          <span id="recBadge" class="rec-badge">--</span>
+        </div>
+        <div id="recBody" class="rec-body">
+          <p class="placeholder">正在获取实时行情…</p>
+        </div>
+      </div>
+
+      <!-- 分时图 -->
+      <div class="card chart-card">
+        <div class="card-head">
+          <h2>当日分时</h2>
+          <div class="legend">
+            <span><i class="lg lg-price"></i>价格</span>
+            <span><i class="lg lg-avg"></i>分时均价</span>
+            <span><i class="lg lg-pre"></i>昨收</span>
+            <span><i class="lg lg-buy"></i>买点信号</span>
+            <span><i class="lg lg-sell"></i>卖点信号</span>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="chart"></canvas>
+          <div id="chartTip" class="chart-tip hidden"></div>
+          <div id="chartEmpty" class="chart-empty hidden">暂无分时数据</div>
+        </div>
+      </div>
+
+      <!-- 今日信号记录 -->
+      <div class="card">
+        <div class="card-head">
+          <h2 id="signalsTitle">今日信号记录</h2>
+          <span id="signalsNote" class="muted small"></span>
+        </div>
+        <div id="signalsList" class="signals-list">
+          <p class="placeholder">暂无记录</p>
+        </div>
+      </div>
+    </section>
+
+    <aside class="col-side">
+      <!-- 参数设置 -->
+      <div class="card">
+        <div class="card-head">
+          <h2>我的参数</h2>
+          <span class="muted small">保存在本浏览器</span>
+        </div>
+        <form id="settingsForm" class="settings" autocomplete="off" novalidate>
+          <label class="field">
+            <span>每次做T股数 <em>必填</em></span>
+            <input id="inLot" type="number" min="100" step="100" inputmode="numeric" placeholder="如 1000（100 的整数倍）" />
+          </label>
+          <label class="field">
+            <span>持仓股数 <em>选填</em></span>
+            <input id="inPosition" type="number" min="0" step="100" inputmode="numeric" placeholder="底仓总股数" />
+          </label>
+          <label class="field">
+            <span>持仓成本价 <em>选填</em></span>
+            <input id="inCost" type="number" min="0" step="0.01" inputmode="decimal" placeholder="元，如 8.50" />
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>佣金费率（万分之）</span>
+              <input id="inCommRate" type="number" min="0" step="0.1" inputmode="decimal" value="2.5" />
+            </label>
+            <label class="field">
+              <span>最低佣金（元）</span>
+              <input id="inMinComm" type="number" min="0" step="1" inputmode="decimal" value="5" />
+            </label>
+          </div>
+          <p class="hint">印花税 0.05%（仅卖出）、过户费 0.001%（沪市双向）固定计入。默认佣金为常见参考值，请按自己券商的费率修改。</p>
+          <div class="form-actions">
+            <button type="submit" class="btn-primary">保存并刷新</button>
+            <span id="settingsMsg" class="muted small"></span>
+          </div>
+        </form>
+      </div>
+
+      <!-- 关键价位 -->
+      <div class="card">
+        <div class="card-head"><h2>关键价位</h2></div>
+        <div id="levelsGrid" class="kv-grid">
+          <p class="placeholder">--</p>
+        </div>
+        <div id="feeLine" class="fee-line muted small"></div>
+      </div>
+
+      <!-- 行情指标 -->
+      <div class="card">
+        <div class="card-head"><h2>行情指标</h2></div>
+        <div id="statsGrid" class="kv-grid">
+          <p class="placeholder">--</p>
+        </div>
+      </div>
+
+      <!-- 成本估算 -->
+      <div id="costCard" class="card hidden">
+        <div class="card-head"><h2>持仓与做T估算</h2></div>
+        <div id="costBody" class="kv-grid"></div>
+      </div>
+
+      <!-- 规则说明 -->
+      <div class="card">
+        <div class="card-head"><h2>信号规则（参考）</h2></div>
+        <ul class="rules">
+          <li>以当日分时均价（成交额÷成交量）为中枢：价格显著低于均价且止跌企稳 → <b>低吸买点（正T）</b>；显著高于均价且滞涨回落 → <b>高抛卖点（反T）</b>。</li>
+          <li>偏离阈值 1.5 倍分时波动率（σ），且到均价的价差必须覆盖一买一卖的佣金、印花税、过户费后仍有 ≥0.3% 净利，否则不发信号。</li>
+          <li>只在 9:35–11:25、13:05–14:40 生成新信号；涨停/跌停附近不发。</li>
+          <li>做T依赖底仓（A股 T+1）：正T是先买、再卖底仓同数量；反T是先卖底仓、再买回。</li>
+          <li>10:30 前波动大、14:40 后时间不够，都不是好的开仓窗口。</li>
+        </ul>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="disclaimer">
+    <p><b>风险提示：</b>本页面所有买卖点均为基于公开行情和固定规则的计算机械参考，不构成任何投资建议，不保证盈利。股市有风险，做T可能做反导致亏损扩大，请结合大盘、板块和个股消息自行判断，盈亏自负。本工具不提供任何下单功能。</p>
+    <p>公开行情接口为非官方接口，数据可能有延迟或中断；页面仅在行情时间与当前时间匹配时生成实时信号。休市或数据异常时会明确提示，不会用模拟数据冒充实时行情。</p>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+{
+  "name": "stock-monitor-600601",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "方正科技（600601）本地盯盘与做T参考买卖点",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.js",
+    "replay": "node test/replay.js"
+  }
+}
