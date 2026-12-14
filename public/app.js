@@ -225,7 +225,7 @@ import { buildStaticSnapshot } from './live-data.js';
     const hint = rec.hint
       ? `<div class="rec-hint">${esc(rec.hint.note || '')}${
           rec.hint.watchBuy != null
-            ? `<br>低吸观察价 <b class="up">${fmt(rec.hint.watchBuy)}</b> · 高抛观察价 <b class="down">${fmt(rec.hint.watchSell)}</b> · 需覆盖价差约 <b>${fmt(rec.hint.minMovePerShare, 3)}</b> 元/股`
+            ? `<br>低吸观察价 <b class="up">${fmt(rec.hint.watchBuy)}</b> · 高抛观察价 <b class="down">${fmt(rec.hint.watchSell)}</b>`
             : ''
         }</div>`
       : '';
