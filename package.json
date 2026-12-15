@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "方正科技（600601）本地盯盘与做T参考买卖点",
+  "description": "方正科技（600601）与立讯精密（002475）双股盯盘与做T参考买卖点",
   "scripts": {
     "start": "node server.js",
     "test": "node --test test/*.test.js",

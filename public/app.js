@@ -1,10 +1,15 @@
-/* 方正科技 600601 做T盯盘前端 */
+/* 双股做T盯盘前端：方正科技 600601 + 立讯精密 002475 */
 import { buildStaticSnapshot } from './live-data.js';
+import { STOCKS } from './lib/stocks.js';
 
 (function () {
   'use strict';
 
-  const STORAGE_KEY = 'dt600601.settings.v1';
+  const STORAGE_KEY = 'dt600601.settings.v2';
+  const LEGACY_KEY = 'dt600601.settings.v1';
+  const ALERTS_SEEN_KEY = 'dt600601.alerts.seen.v1';
+  const BASE_TITLE = document.title;
+
   const params = new URLSearchParams(location.search);
   // GitHub Pages / 任何纯静态托管：没有 Node 服务，由浏览器直接取行情。
   // 本地也可以用 ?static=1 强制走静态模式做验证。
@@ -15,11 +20,15 @@ import { buildStaticSnapshot } from './live-data.js';
   const $ = (id) => document.getElementById(id);
 
   const state = {
-    lastGood: null,
-    lastError: null,
+    data: null,
     timer: null,
-    chart: null,
+    fetchError: null,
+    seenAlerts: loadSeenAlerts(),
+    audioCtx: null,
+    titleTimer: null,
+    panels: new Map(), // code -> 元素引用
   };
+  let settings = readSettings();
 
   // ---------- 工具 ----------
   const esc = (s) =>
@@ -44,58 +53,241 @@ import { buildStaticSnapshot } from './live-data.js';
     if (yuan >= 1e4) return `${(yuan / 1e4).toFixed(0)} 万`;
     return `${yuan.toFixed(0)} 元`;
   }
-  const pad2 = (n) => String(n).padStart(2, '0');
 
-  // ---------- 参数存取 ----------
-  function readSettings() {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    let saved = {};
-    try {
-      saved = raw ? JSON.parse(raw) : {};
-    } catch {
-      saved = {};
-    }
-    return {
-      lot: saved.lot ?? '',
-      position: saved.position ?? '',
-      cost: saved.cost ?? '',
-      commRate: saved.commRate ?? '2.5',
-      minComm: saved.minComm ?? '5',
-    };
+  // ---------- 参数存取（v2 多股；自动迁移 v1 单股） ----------
+  function str(v) {
+    return v == null ? '' : String(v);
   }
 
-  function applySettingsToInputs(s) {
-    $('inLot').value = s.lot;
-    $('inPosition').value = s.position;
-    $('inCost').value = s.cost;
-    $('inCommRate').value = s.commRate;
-    $('inMinComm').value = s.minComm;
+  function emptyStockSettings() {
+    return { lot: '', position: '', cost: '' };
+  }
+
+  function normalizeSettings(raw = {}) {
+    const out = {
+      commRate: str(raw.commRate) || '2.5',
+      minComm: str(raw.minComm) || '5',
+      sound: raw.sound !== false,
+      alertsOn: raw.alertsOn === true,
+      stocks: {},
+    };
+    for (const stock of STOCKS) {
+      const s = raw.stocks?.[stock.code] || {};
+      out.stocks[stock.code] = {
+        lot: str(s.lot),
+        position: str(s.position),
+        cost: str(s.cost),
+      };
+    }
+    return out;
+  }
+
+  function readSettings() {
+    let saved = null;
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) saved = JSON.parse(raw);
+    } catch {
+      saved = null;
+    }
+    if (!saved) {
+      try {
+        const legacyRaw = localStorage.getItem(LEGACY_KEY);
+        if (legacyRaw) {
+          const legacy = JSON.parse(legacyRaw);
+          saved = {
+            commRate: legacy.commRate,
+            minComm: legacy.minComm,
+            stocks: {
+              600601: { lot: legacy.lot, position: legacy.position, cost: legacy.cost },
+            },
+          };
+        }
+      } catch {
+        saved = null;
+      }
+    }
+    return normalizeSettings(saved || {});
+  }
+
+  function saveSettings() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    } catch {
+      /* 隐私模式下可能写不进去，页面仍可用 */
+    }
+  }
+
+  // ---------- 提醒去重 ----------
+  function todayKey() {
+    const now = new Date();
+    const p = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+    return p;
+  }
+
+  function loadSeenAlerts() {
+    try {
+      const raw = sessionStorage.getItem(ALERTS_SEEN_KEY);
+      const obj = raw ? JSON.parse(raw) : null;
+      if (obj && obj.date === todayKey() && Array.isArray(obj.keys)) return new Set(obj.keys);
+    } catch {
+      /* ignore */
+    }
+    return new Set();
+  }
+
+  function persistSeenAlerts() {
+    try {
+      sessionStorage.setItem(
+        ALERTS_SEEN_KEY,
+        JSON.stringify({ date: todayKey(), keys: [...state.seenAlerts].slice(-200) })
+      );
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // ---------- 面板骨架 ----------
+  function buildPanels() {
+    const grid = $('stockGrid');
+    grid.innerHTML = STOCKS.map(
+      (stock) => `
+      <article class="stock-panel" data-panel="${stock.code}">
+        <div class="panel-head">
+          <div>
+            <h2 class="stock-name">${esc(stock.name)}<span class="code">${stock.code}</span></h2>
+            <div class="panel-sub">
+              <span class="board-tag">${esc(stock.board)}</span>
+              <span class="pill mini" data-f="statusPill"><i class="dot"></i><span data-f="statusLabel">加载中</span></span>
+            </div>
+          </div>
+          <div class="panel-price">
+            <b data-f="price">--</b>
+            <span data-f="change">--</span>
+          </div>
+        </div>
+        <div class="panel-meta">
+          <span>行情时间 <b data-f="quoteTime">--</b></span>
+          <span>分时 <b data-f="intradayNote">--</b></span>
+          <span>来源 <b data-f="source">--</b></span>
+        </div>
+        <div class="panel-warn hidden" data-f="warn"></div>
+        <div class="rec-card rec-none" data-f="rec"></div>
+        <div class="chart-wrap">
+          <canvas data-f="chart"></canvas>
+          <div class="chart-empty" data-f="chartEmpty">加载分时…</div>
+          <div class="chart-tip hidden" data-f="tip"></div>
+        </div>
+        <div class="levels-row" data-f="levels"></div>
+        <details class="panel-details">
+          <summary>详细数据与今日信号</summary>
+          <div class="stats-grid" data-f="stats"></div>
+          <div class="signals-list" data-f="signals"></div>
+          <p class="signals-note" data-f="signalsNote"></p>
+        </details>
+      </article>`
+    ).join('');
+
+    state.panels.clear();
+    for (const stock of STOCKS) {
+      const panel = grid.querySelector(`[data-panel="${stock.code}"]`);
+      const f = {};
+      panel.querySelectorAll('[data-f]').forEach((el) => {
+        f[el.dataset.f] = el;
+      });
+      const refs = { stock, panel, f, lastItem: null, chart: null };
+      bindChartHover(refs);
+      state.panels.set(stock.code, refs);
+    }
+  }
+
+  function buildSettingsInputs() {
+    $('stockSettings').innerHTML = STOCKS.map(
+      (stock) => `
+      <div class="stock-setting" data-setting="${stock.code}">
+        <h3>${esc(stock.name)}<span>${stock.code}</span></h3>
+        <div class="fields">
+          <label class="field">
+            <span>每次做T股数<em>必填</em></span>
+            <input data-k="lot" type="number" min="0" step="100" inputmode="numeric" placeholder="如 1000" />
+          </label>
+          <label class="field">
+            <span>当前底仓股数</span>
+            <input data-k="position" type="number" min="0" step="100" inputmode="numeric" placeholder="选填" />
+          </label>
+          <label class="field">
+            <span>成本价（元）</span>
+            <input data-k="cost" type="number" min="0" step="0.01" inputmode="decimal" placeholder="选填" />
+          </label>
+        </div>
+        <p class="fee-hint" data-f-hint="fee">填写股数后显示每次做T的往返费用</p>
+      </div>`
+    ).join('');
+    applySettingsToInputs();
+  }
+
+  function applySettingsToInputs() {
+    $('inCommRate').value = settings.commRate;
+    $('inMinComm').value = settings.minComm;
+    $('inSound').checked = settings.sound;
+    for (const stock of STOCKS) {
+      const box = document.querySelector(`[data-setting="${stock.code}"]`);
+      if (!box) continue;
+      const s = settings.stocks[stock.code] || emptyStockSettings();
+      box.querySelectorAll('[data-k]').forEach((input) => {
+        input.value = s[input.dataset.k] ?? '';
+      });
+    }
   }
 
   function settingsFromInputs() {
-    return {
-      lot: $('inLot').value.trim(),
-      position: $('inPosition').value.trim(),
-      cost: $('inCost').value.trim(),
-      commRate: $('inCommRate').value.trim(),
-      minComm: $('inMinComm').value.trim(),
-    };
+    const next = normalizeSettings(settings);
+    next.commRate = $('inCommRate').value.trim();
+    next.minComm = $('inMinComm').value.trim();
+    next.sound = $('inSound').checked;
+    next.alertsOn = settings.alertsOn;
+    for (const stock of STOCKS) {
+      const box = document.querySelector(`[data-setting="${stock.code}"]`);
+      const s = emptyStockSettings();
+      if (box) {
+        box.querySelectorAll('[data-k]').forEach((input) => {
+          s[input.dataset.k] = input.value.trim();
+        });
+      }
+      next.stocks[stock.code] = s;
+    }
+    return next;
   }
 
-  function buildQuery(s) {
-    const q = new URLSearchParams();
-    if (s.lot !== '') q.set('lot', s.lot);
-    if (s.position !== '') q.set('position', s.position);
-    if (s.cost !== '') q.set('cost', s.cost);
-    if (s.commRate !== '') q.set('commRate', s.commRate);
-    if (s.minComm !== '') q.set('minComm', s.minComm);
-    return q.toString();
+  function validateSettings(s) {
+    const numOk = (v) => v === '' || (Number.isFinite(Number(v)) && Number(v) >= 0);
+    if (!numOk(s.commRate) || s.commRate === '') return '佣金费率需为不小于 0 的数字';
+    if (!numOk(s.minComm)) return '最低佣金需为不小于 0 的数字';
+    for (const stock of STOCKS) {
+      const v = s.stocks[stock.code];
+      if (v.lot !== '') {
+        if (!/^\d+$/.test(v.lot) || Number(v.lot) % 100 !== 0 || Number(v.lot) <= 0) {
+          return `${stock.name}：每次做T股数需为 100 的正整数倍`;
+        }
+      }
+      if (v.position !== '') {
+        if (!/^\d+$/.test(v.position) || Number(v.position) <= 0) {
+          return `${stock.name}：底仓股数需为正整数`;
+        }
+        if (v.lot !== '' && Number(v.lot) > Number(v.position)) {
+          return `${stock.name}：每次做T股数不能大于底仓股数（做T需要底仓）`;
+        }
+      }
+      if (v.cost !== '' && !(Number(v.cost) >= 0 && Number.isFinite(Number(v.cost)))) {
+        return `${stock.name}：成本价需为不小于 0 的数字`;
+      }
+    }
+    return null;
   }
 
   // ---------- 顶部状态 ----------
-  function setPill(code, label) {
-    const pill = $('statusPill');
-    pill.className = `pill pill-${code}`;
+  function setGlobalPill(code, label) {
+    $('statusPill').className = `pill pill-${code}`;
     $('statusLabel').textContent = label;
   }
 
@@ -110,64 +302,122 @@ import { buildStaticSnapshot } from './live-data.js';
     el.textContent = text;
   }
 
-  // ---------- 渲染主流程 ----------
+  function renderGlobalStatus(data) {
+    const items = data.stocks || [];
+    const okItems = items.filter((x) => x.ok);
+    const failCount = items.length - okItems.length;
+    if (okItems.length === 0) {
+      setGlobalPill('error', '行情连接失败');
+      return;
+    }
+    if (failCount > 0) {
+      setGlobalPill('stale', `${failCount} 只行情异常`);
+      return;
+    }
+    const trading = okItems.filter((x) => x.evaluation?.tradable);
+    if (trading.length === items.length) setGlobalPill('trading', '交易中 · 双股监测');
+    else if (trading.length > 0) setGlobalPill('trading', `部分交易中（${trading.length}/${items.length}）`);
+    else {
+      const first = okItems[0].evaluation || {};
+      setGlobalPill(first.status === 'stale' ? 'stale' : first.status || 'closed', first.statusLabel || '休市');
+    }
+  }
+
+  // ---------- 主渲染 ----------
   function render(data) {
-    state.lastGood = data;
-    state.lastError = null;
-    const { quote, evaluation: ev } = data;
-
-    const statusCode = ev.tradable ? 'trading' : ev.status === 'stale' ? 'stale' : ev.status;
-    setPill(statusCode, ev.statusLabel);
-    $('statusDetail').textContent = ev.statusDetail;
-    $('quoteTime').textContent = quote.dataTime || '--';
+    state.data = data;
+    state.fetchError = null;
     $('fetchTime').textContent = data.fetchedAtShanghai || '--';
+    $('modeLabel').textContent =
+      data.mode === 'static' ? '静态版 · 浏览器直连腾讯行情' : '本机服务 · 腾讯/东财行情';
 
-    // 价格
-    const priceEl = $('price');
-    priceEl.textContent = fmt(quote.price);
-    priceEl.className = `price ${clsBySign(quote.change)}`;
-    $('change').textContent = signed(quote.change);
-    $('change').className = `change ${clsBySign(quote.change)}`;
-    $('changePct').textContent = `${signed(quote.changePct)}%`;
-    $('changePct').className = `pct ${clsBySign(quote.changePct)}`;
-    $('qOpen').textContent = fmt(quote.open);
-    $('qPreClose').textContent = fmt(quote.preClose);
-    $('qHigh').textContent = fmt(quote.high);
-    $('qLow').textContent = fmt(quote.low);
-    $('qSource').textContent = quote.source;
-    $('quoteTime').textContent = quote.dataTime || '--';
-    document.querySelector('.quote-card').classList.remove('stale-data');
+    const items = data.stocks || [];
+    const failed = items.filter((x) => !x.ok);
+    if (failed.length === items.length) {
+      showBanner(`全部行情获取失败：${esc(failed[0]?.error || '网络异常')}。未使用任何模拟数据，将自动重试。`, 'error');
+    } else if (failed.length > 0) {
+      showBanner(
+        `${failed.map((x) => `${x.name || x.code}：${x.error || '行情获取失败'}`).join('；')}。该股票暂停信号展示，正在自动重试。`,
+        'warn'
+      );
+    } else {
+      showBanner('');
+    }
 
-    if (data.warnings && data.warnings.length) showBanner(data.warnings.join('；'), 'warn');
-    else showBanner('');
-
-    renderRecommendation(ev);
-    renderLevels(ev);
-    renderStats(quote, ev);
-    renderCost(ev);
-    renderSignals(ev);
-    renderChart(data);
+    for (const item of items) {
+      const refs = state.panels.get(item.code);
+      if (refs) renderPanel(refs, item);
+    }
+    renderGlobalStatus(data);
+    updateFeeHints();
+    fireAlerts(data);
   }
 
-  function renderError(err) {
-    state.lastError = err;
-    const msg = err && err.message ? err.message : '网络异常';
-    setPill('error', '行情连接失败');
-    $('statusDetail').textContent = '实时行情中断，已暂停信号展示';
-    showBanner(`行情获取失败：${msg}。页面未使用任何模拟数据，将自动重试。`, 'error');
-    document.querySelector('.quote-card').classList.add('stale-data');
+  function renderPanel(refs, item) {
+    const { f, panel } = refs;
+    refs.lastItem = item;
+    panel.classList.remove('has-error');
 
-    const card = $('recCard');
-    card.className = 'card rec-card rec-warn';
-    $('recBadge').textContent = '行情异常';
-    $('recBody').innerHTML = `
-      <div class="rec-title">行情连接失败，暂停信号展示</div>
-      <p class="rec-message">${esc(msg)}</p>
-      <p class="rec-footnote">${state.lastGood ? `下方仍保留上次成功获取的数据（行情时间 ${esc(state.lastGood.quote.dataTime)}），已过期，不能作为当前交易依据。` : '尚未成功获取到行情。'}正在自动重试…</p>`;
+    if (!item.ok) {
+      panel.classList.add('has-error');
+      f.statusPill.className = 'pill mini pill-error';
+      f.statusLabel.textContent = '行情异常';
+      f.price.textContent = '--';
+      f.price.className = 'flat';
+      f.change.textContent = '暂停信号';
+      f.change.className = 'muted';
+      f.quoteTime.textContent = '--';
+      f.intradayNote.textContent = '--';
+      f.source.textContent = '--';
+      f.warn.classList.remove('hidden');
+      f.warn.textContent = item.error || '实时行情获取失败，正在自动重试';
+      f.rec.className = 'rec-card rec-warn';
+      f.rec.innerHTML = `
+        <div class="rec-head"><span class="rec-badge">行情异常</span></div>
+        <div class="rec-title">暂停该股票的信号展示</div>
+        <p class="rec-message">${esc(item.error || '实时行情获取失败')}</p>
+        <p class="rec-footnote">页面不会用模拟数据代替实时行情；恢复后自动继续。已触发过的提醒不会重复。</p>`;
+      f.levels.innerHTML = '';
+      f.stats.innerHTML = '';
+      f.signals.innerHTML = '';
+      f.signalsNote.textContent = '';
+      f.chartEmpty.classList.remove('hidden');
+      f.chartEmpty.textContent = '行情异常，分时暂不可用';
+      f.tip.classList.add('hidden');
+      refs.chart = null;
+      clearCanvas(f.chart);
+      return;
+    }
+
+    const { quote, evaluation: ev } = item;
+    f.statusPill.className = `pill mini pill-${ev.tradable ? 'trading' : ev.status === 'stale' ? 'stale' : ev.status}`;
+    f.statusLabel.textContent = ev.statusLabel || '--';
+    f.statusPill.title = ev.statusDetail || '';
+
+    f.price.textContent = fmt(quote.price);
+    f.price.className = clsBySign(quote.change);
+    f.change.textContent = `${signed(quote.change)}（${signed(quote.changePct)}%）`;
+    f.change.className = clsBySign(quote.changePct);
+    f.quoteTime.textContent = quote.dataTime || '--';
+    f.intradayNote.textContent = item.intraday ? `${item.intraday.series.length} 个分时点` : '不可用';
+    f.source.textContent = quote.source || '--';
+
+    if (item.warnings && item.warnings.length) {
+      f.warn.classList.remove('hidden');
+      f.warn.textContent = item.warnings.join('；');
+    } else {
+      f.warn.classList.add('hidden');
+      f.warn.textContent = '';
+    }
+
+    renderRecommendation(f.rec, ev);
+    renderLevels(f.levels, ev);
+    renderStats(f.stats, quote, ev);
+    renderSignals(f.signals, f.signalsNote, ev);
+    drawChart(refs);
   }
 
-  function renderRecommendation(ev) {
-    const card = $('recCard');
+  function renderRecommendation(el, ev) {
     const rec = ev.recommendation || {};
     const action = rec.action || 'wait';
     const isExit = action === 'take_profit' || action === 'buyback';
@@ -183,13 +433,13 @@ import { buildStaticSnapshot } from './live-data.js';
       action === 'buyback' ? '回补参考（反T）' :
       action === 'wait' ? '观望' :
       action === 'need_config' ? '待完善参数' : ev.statusLabel || '提示';
-    card.className = `card rec-card ${cls}`;
-    $('recBadge').textContent = badge;
+    el.className = `rec-card ${cls}`;
 
     if (isExit) {
       const s = rec.signal;
       const wasBuy = s.side === 'buy';
-      $('recBody').innerHTML = `
+      el.innerHTML = `
+        <div class="rec-head"><span class="rec-badge">${badge}</span></div>
         <div class="rec-title">${esc(rec.title)}</div>
         <div class="signal-grid">
           <div class="signal-cell highlight"><span>操作参考价</span><b>${fmt(s.exitPrice)}</b><small>当前价附近</small></div>
@@ -207,62 +457,53 @@ import { buildStaticSnapshot } from './live-data.js';
       const s = rec.signal;
       const isBuy = action === 'buy';
       const ongoing = s.ongoing ? '<span class="ongoing-tag">持续中</span>' : '';
-      $('recBody').innerHTML = `
+      el.innerHTML = `
+        <div class="rec-head"><span class="rec-badge">${badge}</span></div>
         <div class="rec-title">${esc(rec.title)}${ongoing}</div>
         <div class="signal-grid">
           <div class="signal-cell highlight"><span>${isBuy ? '低吸参考价' : '高抛参考价'}</span><b>${fmt(s.price)}</b><small>触发时间 ${esc(s.time)}</small></div>
           <div class="signal-cell"><span>${isBuy ? '反弹卖出目标' : '回落买回目标'}</span><b>${fmt(s.target)}</b><small>分时均价附近</small></div>
           <div class="signal-cell"><span>${isBuy ? '止损参考（跌破离场）' : '止损参考（涨破回补）'}</span><b>${fmt(s.stop)}</b><small>${isBuy ? '今日低点下方 1 分' : '今日高点上方 1 分'}</small></div>
           <div class="signal-cell"><span>预计净利（扣费后）</span><b>¥${fmt(s.netTotal)}</b><small>${fmt(s.netPerShare, 3)} 元/股 × ${s.lotSize} 股</small></div>
-          <div class="signal-cell"><span>做T数量</span><b>${s.lotSize}</b><small>股（一小单：${fmt(s.fees.total)} 元）</small></div>
+          <div class="signal-cell"><span>做T数量</span><b>${s.lotSize}</b><small>股 · 往返费用 ¥${fmt(s.fees.total)}</small></div>
         </div>
         <p class="rec-message">${esc(rec.message)}</p>
         <ul class="reasons">${(s.reasons || []).map((r) => `<li>${esc(r)}</li>`).join('')}</ul>
-        <p class="rec-footnote">参考信号，不构成投资建议，不保证盈利；${isBuy ? '若价格跌破止损参考则视为信号失效' : '若价格涨破止损参考则视为信号失效'}，请结合盘面自行判断。</p>`;
+        <p class="rec-footnote">参考信号，不构成投资建议，不保证盈利；${isBuy ? '价格跌破止损参考视为信号失效' : '价格涨破止损参考视为信号失效'}，请结合盘面自行判断。</p>`;
       return;
     }
 
     const hint = rec.hint
       ? `<div class="rec-hint">${esc(rec.hint.note || '')}${
-          rec.hint.watchBuy != null
-            ? `<br>低吸观察价 <b class="up">${fmt(rec.hint.watchBuy)}</b> · 高抛观察价 <b class="down">${fmt(rec.hint.watchSell)}</b>`
-            : ''
+          rec.hint.watchBuy != null ? '<br>具体观察价见下方价位条。' : ''
         }</div>`
       : '';
-    $('recBody').innerHTML = `
+    el.innerHTML = `
+      <div class="rec-head"><span class="rec-badge">${badge}</span></div>
       <div class="rec-title">${esc(rec.title || '')}</div>
       <p class="rec-message">${esc(rec.message || '')}</p>
       ${hint}
       <p class="rec-footnote">信号仅基于实时行情按固定规则计算，是参考不是保证。${ev.tradable ? '' : '当前不在可生成实时信号的交易状态。'}</p>`;
   }
 
-  function renderLevels(ev) {
+  function renderLevels(el, ev) {
     const lv = ev.levels || {};
     const m = ev.metrics;
     const cells = [
-      { label: '低吸观察价', value: lv.watchBuy != null ? fmt(lv.watchBuy) : '--', accent: true },
-      { label: '高抛观察价', value: lv.watchSell != null ? fmt(lv.watchSell) : '--', accent: true },
+      { label: '低吸观察', value: lv.watchBuy != null ? fmt(lv.watchBuy) : '--', cls: 'chip-buy' },
+      { label: '高抛观察', value: lv.watchSell != null ? fmt(lv.watchSell) : '--', cls: 'chip-sell' },
       { label: '分时均价', value: lv.vwap != null ? fmt(lv.vwap) : '--' },
-      { label: '相对均价偏离', value: m ? `${signed(m.devPct)}%（${signed(m.z, 1)}σ）` : '--' },
-      { label: '今日最高', value: fmt(lv.high) },
-      { label: '今日最低', value: fmt(lv.low) },
-      { label: '涨停参考', value: fmt(lv.limitUp), cls: 'up' },
-      { label: '跌停参考', value: fmt(lv.limitDown), cls: 'down' },
+      { label: '偏离均价', value: m ? `${signed(m.devPct)}%（${signed(m.z, 1)}σ）` : '--' },
+      { label: '今日高/低', value: `${fmt(lv.high)} / ${fmt(lv.low)}` },
+      { label: '涨停/跌停', value: `${fmt(lv.limitUp)} / ${fmt(lv.limitDown)}` },
     ];
-    $('levelsGrid').innerHTML = cells
-      .map((c) => `<div class="kv ${c.accent ? 'accent' : ''}"><span>${c.label}</span><b class="${c.cls || ''}">${c.value}</b></div>`)
+    el.innerHTML = cells
+      .map((c) => `<span class="chip ${c.cls || ''}">${c.label}<b>${c.value}</b></span>`)
       .join('');
-
-    const fee = ev.feeInfo;
-    if (fee) {
-      const needTicks = Math.ceil((fee.perShare - 1e-9) / 0.01);
-      $('feeLine').innerHTML = `每次做T <b>${fee.lotSize}</b> 股：一买一卖总费用约 <b>¥${fmt(fee.roundTripTotal)}</b>，折合 <b>${fmt(fee.perShare, 4)}</b> 元/股（约股价的 ${fmt(fee.breakEvenPct)}%，至少 ${needTicks} 个价位才保本）。<br>信号规则要求扣费后仍有 ≥0.3% 净利才提示。`;
-    } else {
-      $('feeLine').textContent = '填写「每次做T股数」后计算手续费与保本价差。';
-    }
   }
 
-  function renderStats(quote, ev) {
+  function renderStats(el, quote, ev) {
+    const cost = ev.costInfo;
     const cells = [
       { label: '今开', value: fmt(quote.open) },
       { label: '昨收', value: fmt(quote.preClose) },
@@ -273,47 +514,28 @@ import { buildStaticSnapshot } from './live-data.js';
       { label: '换手率', value: quote.turnover ? `${fmt(quote.turnover)}%` : '--' },
       { label: '量比', value: quote.volumeRatio ? fmt(quote.volumeRatio) : '--' },
       { label: '振幅', value: quote.amplitude ? `${fmt(quote.amplitude)}%` : '--' },
-      { label: '分时均价', value: ev.levels && ev.levels.vwap != null ? fmt(ev.levels.vwap) : '--' },
     ];
-    $('statsGrid').innerHTML = cells
-      .map((c) => `<div class="kv"><span>${c.label}</span><b class="${c.cls || ''}">${c.value}</b></div>`)
-      .join('');
+    if (cost) {
+      cells.push({ label: '底仓市值', value: `¥${fmt(cost.marketValue)}` });
+      cells.push({ label: '浮动盈亏', value: `¥${signed(cost.floatingPnl)}（${signed(cost.floatingPct)}%）`, cls: clsBySign(cost.floatingPnl) });
+      if (cost.tNetProfit != null) {
+        cells.push({ label: '一次T净赚估算', value: `¥${fmt(cost.tNetProfit)}`, cls: 'up' });
+        cells.push({ label: '摊薄后成本', value: `${fmt(cost.newCostPrice, 3)} 元` });
+      }
+    }
+    el.innerHTML = cells.map((c) => `<div class="stat"><span>${c.label}</span><b class="${c.cls || ''}">${c.value}</b></div>`).join('');
   }
 
-  function renderCost(ev) {
-    const c = ev.costInfo;
-    const card = $('costCard');
-    if (!c) {
-      card.classList.add('hidden');
-      return;
-    }
-    card.classList.remove('hidden');
-    const cells = [
-      { label: '持仓股数', value: `${c.position} 股` },
-      { label: '成本价', value: `${fmt(c.costPrice)} 元` },
-      { label: '当前市值', value: `¥${fmt(c.marketValue)}` },
-      { label: '浮动盈亏', value: `¥${signed(c.floatingPnl)}（${signed(c.floatingPct)}%）`, cls: clsBySign(c.floatingPnl) },
-    ];
-    if (c.tNetProfit != null) {
-      cells.push({ label: '一次做T净赚估算', value: `¥${fmt(c.tNetProfit)}`, cls: 'up' });
-      cells.push({ label: '摊薄后成本估算', value: `${fmt(c.newCostPrice, 3)} 元` });
-    }
-    $('costBody').innerHTML =
-      cells.map((x) => `<div class="kv"><span>${x.label}</span><b class="${x.cls || ''}">${x.value}</b></div>`).join('') +
-      (c.note ? `<p class="hint" style="grid-column:1/-1;margin:2px 0 0">${esc(c.note)}</p>` : '');
-  }
-
-  function renderSignals(ev) {
-    $('signalsTitle').textContent = ev.tradable ? '今日已触发信号' : '信号规则回放（非实时）';
-    $('signalsNote').textContent = ev.signalNote || '';
+  function renderSignals(listEl, noteEl, ev) {
+    noteEl.textContent = ev.signalNote || '';
     const list = ev.signals || [];
     if (list.length === 0) {
-      $('signalsList').innerHTML = `<p class="placeholder">${
+      listEl.innerHTML = `<p class="placeholder">${
         ev.configErrors && ev.configErrors.length ? '填写参数后显示信号记录' : '当日暂未触发信号（条件未满足不发信号）'
       }</p>`;
       return;
     }
-    $('signalsList').innerHTML = list
+    listEl.innerHTML = list
       .slice()
       .reverse()
       .map((s) => {
@@ -327,7 +549,7 @@ import { buildStaticSnapshot } from './live-data.js';
           <span class="tag">${isBuy ? '买点' : '卖点'}</span>
           <div class="si-main">
             <span>${esc(s.time)}</span>
-            <span>参考价 <b>${fmt(s.price)}</b></span>
+            <span>参考 <b>${fmt(s.price)}</b></span>
             <span>目标 <b>${fmt(s.target)}</b></span>
             <span>止损 <b>${fmt(s.stop)}</b></span>
             <span>净利 <b>¥${fmt(s.netTotal)}</b></span>
@@ -339,7 +561,24 @@ import { buildStaticSnapshot } from './live-data.js';
       .join('');
   }
 
-  // ---------- 分时图（Canvas 手绘，无外部依赖） ----------
+  function updateFeeHints() {
+    for (const stock of STOCKS) {
+      const box = document.querySelector(`[data-setting="${stock.code}"]`);
+      if (!box) continue;
+      const hint = box.querySelector('[data-f-hint="fee"]');
+      const item = (state.data?.stocks || []).find((x) => x.code === stock.code);
+      const fee = item?.ok ? item.evaluation?.feeInfo : null;
+      if (fee) {
+        hint.textContent = `每次 ${fee.lotSize} 股：一买一卖约 ¥${fmt(fee.roundTripTotal)}（${fmt(fee.perShare, 4)} 元/股，约股价的 ${fmt(fee.breakEvenPct)}%），信号要求扣费后仍有 ≥0.3% 净利。`;
+      } else {
+        hint.textContent = item && item.ok
+          ? '填写「每次做T股数」（100 的整数倍）后计算往返费用'
+          : '填写股数后显示每次做T的往返费用';
+      }
+    }
+  }
+
+  // ---------- 分时图（Canvas 手绘，每只股票独立实例） ----------
   function timeToIndex(t) {
     const [h, m] = t.split(':').map(Number);
     const mins = h * 60 + m;
@@ -347,31 +586,41 @@ import { buildStaticSnapshot } from './live-data.js';
     return 120 + Math.min(120, Math.max(0, mins - 780));
   }
 
-  function renderChart(data) {
-    const wrap = document.querySelector('.chart-wrap');
-    const canvas = $('chart');
-    const empty = $('chartEmpty');
+  function clearCanvas(canvas) {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+    canvas.height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+  }
+
+  function drawChart(refs) {
+    const { f } = refs;
+    const item = refs.lastItem;
+    if (!item || !item.ok) return;
+    const wrap = f.chart.parentElement;
     const dpr = window.devicePixelRatio || 1;
     const W = wrap.clientWidth;
     const H = wrap.clientHeight;
     if (W <= 0 || H <= 0) return;
-    canvas.width = Math.round(W * dpr);
-    canvas.height = Math.round(H * dpr);
-    const ctx = canvas.getContext('2d');
+    f.chart.width = Math.round(W * dpr);
+    f.chart.height = Math.round(H * dpr);
+    const ctx = f.chart.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
 
-    const srcSeries = data.intraday ? data.intraday.series : [];
-    const ev = data.evaluation;
-    const quote = data.quote;
+    const srcSeries = item.intraday ? item.intraday.series : [];
+    const ev = item.evaluation;
+    const quote = item.quote;
     if (!srcSeries.length) {
-      empty.classList.remove('hidden');
-      state.chart = null;
+      f.chartEmpty.classList.remove('hidden');
+      f.chartEmpty.textContent = '分时数据暂不可用，信号仍按实时价计算';
+      refs.chart = null;
       return;
     }
-    empty.classList.add('hidden');
+    f.chartEmpty.classList.add('hidden');
 
-    // 构造绘制点：分时K线 + 最新实时价（若比最后一根K线更新）
     const points = srcSeries.map((b) => ({
       time: b.time,
       price: b.close,
@@ -379,11 +628,10 @@ import { buildStaticSnapshot } from './live-data.js';
       high: b.high,
       low: b.low,
       vol: b.vol,
-      prevClose: b.close,
     }));
     const qTime = (quote.dataTime || '').slice(11, 16);
     const qVwap = ev.levels && ev.levels.vwapRaw ? ev.levels.vwapRaw : quote.avgPrice;
-    if (quote.dataDate === data.intraday.date && qTime >= '09:30' && qTime <= '15:00') {
+    if (quote.dataDate === item.intraday.date && qTime >= '09:30' && qTime <= '15:00') {
       const last = points[points.length - 1];
       if (qTime > last.time) {
         points.push({ time: qTime, price: quote.price, avg: qVwap, high: quote.price, low: quote.price, vol: 0, isTick: true });
@@ -395,7 +643,6 @@ import { buildStaticSnapshot } from './live-data.js';
       }
     }
 
-    // 价格范围
     let lo = Infinity;
     let hi = -Infinity;
     for (const p of points) {
@@ -430,15 +677,13 @@ import { buildStaticSnapshot } from './live-data.js';
     const xOf = (idx) => padL + (idx / 240) * plotW;
     const yOf = (p) => padT + ((hi - p) / (hi - lo)) * priceH;
 
-    state.chart = { points, padL, plotW, priceH, padT, volH, gapV, axisH, W, H, xOf, yOf, lo, hi };
+    refs.chart = { points, padL, plotW, priceH, padT, volH, gapV, axisH, W, H, xOf, yOf, lo, hi };
 
-    // 网格与价格刻度
     ctx.font = '11px -apple-system, "PingFang SC", sans-serif';
     ctx.textBaseline = 'middle';
-    const gridLines = 4;
-    for (let i = 0; i <= gridLines; i++) {
-      const y = padT + (priceH * i) / gridLines;
-      const val = hi - ((hi - lo) * i) / gridLines;
+    for (let i = 0; i <= 4; i++) {
+      const y = padT + (priceH * i) / 4;
+      const val = hi - ((hi - lo) * i) / 4;
       ctx.strokeStyle = 'rgba(255,255,255,0.06)';
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -450,7 +695,6 @@ import { buildStaticSnapshot } from './live-data.js';
       ctx.fillText(val.toFixed(2), padL + plotW + 8, y);
     }
 
-    // 时间刻度
     const ticks = [
       { idx: 0, label: '09:30' },
       { idx: 60, label: '10:30' },
@@ -471,7 +715,6 @@ import { buildStaticSnapshot } from './live-data.js';
       ctx.fillText(t.label, Math.min(Math.max(x, padL + 24), padL + plotW - 24), padT + priceH + 7);
     }
 
-    // 昨收线
     if (quote.preClose > 0) {
       const y = yOf(quote.preClose);
       ctx.save();
@@ -485,7 +728,6 @@ import { buildStaticSnapshot } from './live-data.js';
       ctx.restore();
     }
 
-    // 价格线下渐变填充
     ctx.beginPath();
     points.forEach((p, i) => {
       const x = xOf(timeToIndex(p.time));
@@ -503,7 +745,6 @@ import { buildStaticSnapshot } from './live-data.js';
     ctx.fillStyle = grad;
     ctx.fill();
 
-    // 分时均价线
     ctx.beginPath();
     points.forEach((p, i) => {
       const x = xOf(timeToIndex(p.time));
@@ -515,7 +756,6 @@ import { buildStaticSnapshot } from './live-data.js';
     ctx.lineWidth = 1.3;
     ctx.stroke();
 
-    // 价格线
     ctx.beginPath();
     points.forEach((p, i) => {
       const x = xOf(timeToIndex(p.time));
@@ -528,7 +768,6 @@ import { buildStaticSnapshot } from './live-data.js';
     ctx.lineJoin = 'round';
     ctx.stroke();
 
-    // 最新价圆点
     const last = points[points.length - 1];
     const lx = xOf(timeToIndex(last.time));
     const ly = yOf(last.price);
@@ -537,7 +776,6 @@ import { buildStaticSnapshot } from './live-data.js';
     ctx.fillStyle = quote.change >= 0 ? '#f0544f' : '#21b573';
     ctx.fill();
 
-    // 成交量
     const volTop = padT + priceH + gapV + axisH - 6;
     let maxVol = 0;
     for (const p of points) maxVol = Math.max(maxVol, p.vol || 0);
@@ -547,14 +785,13 @@ import { buildStaticSnapshot } from './live-data.js';
         const p = points[i];
         if (!p.vol) continue;
         const prev = i > 0 ? points[i - 1].price : quote.preClose;
-        const h = Math.max(1, ((p.vol / maxVol) * (volH - 6)));
+        const h = Math.max(1, (p.vol / maxVol) * (volH - 6));
         const x = xOf(timeToIndex(p.time));
         ctx.fillStyle = p.price >= prev ? 'rgba(240, 84, 79, 0.55)' : 'rgba(33, 181, 115, 0.55)';
         ctx.fillRect(x - barW / 2, volTop - h, barW, h);
       }
     }
 
-    // 信号标记
     for (const s of signals) {
       const x = xOf(timeToIndex(s.time));
       const y = yOf(s.price);
@@ -592,22 +829,21 @@ import { buildStaticSnapshot } from './live-data.js';
     ctx.closePath();
   }
 
-  // 图表悬停提示
-  function bindChartHover() {
-    const canvas = $('chart');
-    const tip = $('chartTip');
-    canvas.addEventListener('mousemove', (e) => {
-      const c = state.chart;
+  // 图表悬停提示（每只股票独立）
+  function bindChartHover(refs) {
+    const { f } = refs;
+    f.chart.addEventListener('mousemove', (e) => {
+      const c = refs.chart;
       if (!c) {
-        tip.classList.add('hidden');
+        f.tip.classList.add('hidden');
         return;
       }
-      const rect = canvas.getBoundingClientRect();
+      const rect = f.chart.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const idx = Math.round(((mx - c.padL) / c.plotW) * 240);
       if (idx < 0 || idx > 240) {
-        tip.classList.add('hidden');
-        renderChart(state.lastGood);
+        f.tip.classList.add('hidden');
+        drawChart(refs);
         return;
       }
       let best = null;
@@ -620,13 +856,12 @@ import { buildStaticSnapshot } from './live-data.js';
         }
       }
       if (!best || bestDist > 6) {
-        tip.classList.add('hidden');
+        f.tip.classList.add('hidden');
         return;
       }
-      renderChart(state.lastGood);
-      // 重绘后叠加十字线
-      const c2 = state.chart;
-      const ctx = canvas.getContext('2d');
+      drawChart(refs);
+      const c2 = refs.chart;
+      const ctx = f.chart.getContext('2d');
       const dpr = window.devicePixelRatio || 1;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       const x = c2.xOf(timeToIndex(best.time));
@@ -646,98 +881,299 @@ import { buildStaticSnapshot } from './live-data.js';
       ctx.arc(x, y, 3.5, 0, Math.PI * 2);
       ctx.fillStyle = '#ffffff';
       ctx.fill();
-      tip.innerHTML = `<b>${esc(best.time)}</b><br>价格 <b>${fmt(best.price)}</b><br>均价 <b>${fmt(best.avg)}</b>${best.vol ? `<br>成交量 <b>${Math.round(best.vol)}</b> 手` : ''}`;
-      tip.classList.remove('hidden');
-      const tipW = tip.offsetWidth;
+      f.tip.innerHTML = `<b>${esc(best.time)}</b><br>价格 <b>${fmt(best.price)}</b><br>均价 <b>${fmt(best.avg)}</b>${best.vol ? `<br>成交量 <b>${Math.round(best.vol)}</b> 手` : ''}`;
+      f.tip.classList.remove('hidden');
+      const tipW = f.tip.offsetWidth;
       const left = x + 12 + tipW > c2.W ? x - tipW - 12 : x + 12;
-      tip.style.left = `${Math.max(4, left)}px`;
-      tip.style.top = `${Math.max(4, Math.min(y - 30, c2.H - 96))}px`;
+      f.tip.style.left = `${Math.max(4, left)}px`;
+      f.tip.style.top = `${Math.max(4, Math.min(y - 30, c2.H - 96))}px`;
     });
-    canvas.addEventListener('mouseleave', () => {
-      tip.classList.add('hidden');
-      if (state.lastGood) renderChart(state.lastGood);
+    f.chart.addEventListener('mouseleave', () => {
+      f.tip.classList.add('hidden');
+      drawChart(refs);
     });
+  }
+
+  // ---------- 提醒 ----------
+  const ALERT_ACTIONS = {
+    buy: { label: '低吸买点参考', toast: 'buy' },
+    sell: { label: '高抛卖点参考', toast: 'sell' },
+    take_profit: { label: '已到目标：卖出底仓完成正T', toast: 'exit' },
+    buyback: { label: '已到目标：买回完成反T', toast: 'exit' },
+  };
+
+  function unlockAudio() {
+    if (state.audioCtx) return;
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (Ctx) state.audioCtx = new Ctx();
+    } catch {
+      state.audioCtx = null;
+    }
+  }
+
+  function beep() {
+    const ctx = state.audioCtx;
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    const now = ctx.currentTime;
+    [880, 660].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.0001, now + i * 0.18);
+      gain.gain.exponentialRampToValueAtTime(0.16, now + i * 0.18 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.18 + 0.16);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now + i * 0.18);
+      osc.stop(now + i * 0.18 + 0.18);
+    });
+  }
+
+  function showToast({ code, name, action, message, signal }) {
+    const meta = ALERT_ACTIONS[action];
+    if (!meta) return;
+    const box = $('alertToast');
+    const item = document.createElement('div');
+    item.className = `toast-item ${meta.toast}`;
+    item.innerHTML = `
+      <button type="button" class="tx" aria-label="关闭">×</button>
+      <div class="tt">${esc(name)} ${code} · ${esc(meta.label)}</div>
+      <div class="tb">${esc(message || '')}${
+        signal ? `<br>参考价 ${fmt(signal.price ?? signal.exitPrice)} · 目标 ${fmt(signal.target)} · ${signal.lotSize} 股` : ''
+      }</div>`;
+    item.querySelector('.tx').addEventListener('click', () => item.remove());
+    box.prepend(item);
+    while (box.children.length > 3) box.lastElementChild.remove();
+    setTimeout(() => item.remove(), 20000);
+  }
+
+  function flashTitle({ code, name, action }) {
+    const meta = ALERT_ACTIONS[action];
+    if (!meta) return;
+    const short = action === 'buy' ? '低吸买点' : action === 'sell' ? '高抛卖点' : '到目标价';
+    document.title = `【${name} ${short}】${BASE_TITLE}`;
+    clearTimeout(state.titleTimer);
+    state.titleTimer = setTimeout(() => {
+      document.title = BASE_TITLE;
+    }, 30000);
+  }
+
+  function flashPanel(code) {
+    const refs = state.panels.get(code);
+    if (!refs) return;
+    refs.panel.classList.add('alerting');
+    setTimeout(() => refs.panel.classList.remove('alerting'), 6000);
+  }
+
+  function notifyDesktop({ code, name, action, message, signal }) {
+    if (!settings.alertsOn) return;
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    const meta = ALERT_ACTIONS[action];
+    try {
+      const n = new Notification(`${name} ${code} · ${meta.label}`, {
+        body: `${message || ''}${signal ? `\n参考价 ${fmt(signal.price ?? signal.exitPrice)}，目标 ${fmt(signal.target)}` : ''}`,
+        tag: `dt-${code}-${action}-${signal?.time || ''}`,
+        renotify: false,
+        silent: !settings.sound,
+      });
+      n.onclick = () => window.focus();
+    } catch {
+      /* 某些浏览器仅允许通过 Service Worker 发通知 */
+    }
+  }
+
+  function fireAlerts(data) {
+    for (const item of data.stocks || []) {
+      if (!item.ok) continue;
+      const ev = item.evaluation;
+      if (!ev || !ev.tradable) continue;
+      const rec = ev.recommendation || {};
+      const meta = ALERT_ACTIONS[rec.action];
+      if (!meta) continue;
+      const s = rec.signal;
+      if (!s) continue;
+      const key = `${item.code}|${item.quote.dataDate}|${rec.action}|${s.side}|${s.time}|${s.price}`;
+      if (state.seenAlerts.has(key)) continue;
+      state.seenAlerts.add(key);
+      persistSeenAlerts();
+
+      const payload = {
+        code: item.code,
+        name: item.name || item.code,
+        action: rec.action,
+        message: rec.message || rec.title || '',
+        signal: s,
+      };
+      showToast(payload);
+      flashPanel(item.code);
+      flashTitle(payload);
+      if (settings.alertsOn) {
+        if (settings.sound) beep();
+        if (navigator.vibrate) navigator.vibrate([120, 60, 120]);
+        notifyDesktop(payload);
+      }
+    }
+  }
+
+  function updateAlertBtn() {
+    const btn = $('alertBtn');
+    btn.classList.toggle('on', settings.alertsOn);
+    const denied = 'Notification' in window && Notification.permission === 'denied';
+    btn.classList.toggle('denied', denied && settings.alertsOn);
+    btn.textContent = settings.alertsOn
+      ? denied
+        ? '🔔 页面提醒已开（系统通知被拒）'
+        : '🔔 提醒已开启'
+      : '🔔 开启提醒';
+  }
+
+  async function toggleAlerts() {
+    settings.alertsOn = !settings.alertsOn;
+    unlockAudio();
+    if (state.audioCtx?.state === 'suspended') state.audioCtx.resume().catch(() => {});
+    saveSettings();
+    updateAlertBtn();
+    if (settings.alertsOn) beep();
+    // 系统通知权限单独申请：即使浏览器不弹窗或用户不响应，页面内提醒也已生效
+    if (settings.alertsOn && 'Notification' in window && Notification.permission === 'default') {
+      try {
+        await Notification.requestPermission();
+      } catch {
+        /* ignore */
+      }
+      updateAlertBtn();
+    }
   }
 
   // ---------- 轮询 ----------
   function nextInterval() {
-    if (state.lastError) return 5000;
-    const ev = state.lastGood && state.lastGood.evaluation;
-    if (!ev) return 5000;
-    if (ev.tradable) return 3000;
-    if (ev.status === 'preopen' || ev.status === 'lunch') return 15000;
-    if (ev.status === 'stale') return 5000;
+    if (state.fetchError) return 5000;
+    const items = state.data?.stocks || [];
+    if (items.length === 0) return 5000;
+    if (items.some((x) => !x.ok)) return 5000;
+    const evs = items.map((x) => x.evaluation).filter(Boolean);
+    if (evs.some((ev) => ev.tradable)) return 3000;
+    if (evs.some((ev) => ev.status === 'preopen' || ev.status === 'lunch')) return 15000;
+    if (evs.some((ev) => ev.status === 'stale')) return 5000;
     return 60000;
   }
 
-  function schedule() {
+  function schedule(delay = nextInterval()) {
     clearTimeout(state.timer);
     state.timer = setTimeout(() => {
       if (document.hidden) {
-        schedule();
+        schedule(10000);
         return;
       }
       fetchSnapshot();
-    }, nextInterval());
+    }, delay);
+  }
+
+  function buildRequestBody() {
+    return {
+      stocks: STOCKS.map((stock) => {
+        const s = settings.stocks[stock.code] || {};
+        return {
+          code: stock.code,
+          lotSize: s.lot === '' ? undefined : Number(s.lot),
+          position: s.position === '' ? undefined : Number(s.position),
+          costPrice: s.cost === '' ? undefined : Number(s.cost),
+        };
+      }),
+      commissionRate: settings.commRate === '' ? undefined : Number(settings.commRate) / 10000,
+      minCommission: settings.minComm === '' ? undefined : Number(settings.minComm),
+    };
   }
 
   async function fetchSnapshot() {
     clearTimeout(state.timer);
-    const s = readSettings();
     try {
+      let data;
       if (STATIC_MODE) {
-        render(await buildStaticSnapshot(s));
-        return;
+        data = await buildStaticSnapshot(settings);
+      } else {
+        const res = await fetch('/api/snapshot', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(buildRequestBody()),
+          cache: 'no-store',
+        });
+        data = await res.json().catch(() => ({ ok: false, error: `服务返回异常（HTTP ${res.status}）` }));
+        if (!res.ok && !data.error) data.error = `HTTP ${res.status}`;
+        if (!data.ok && !data.stocks) throw new Error(data.error || `HTTP ${res.status}`);
       }
-      const res = await fetch(`/api/snapshot?${buildQuery(s)}`, { cache: 'no-store' });
-      const data = await res.json().catch(() => ({ ok: false, error: `服务返回异常（HTTP ${res.status}）` }));
-      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
       render(data);
+      state.fetchError = null;
     } catch (err) {
-      renderError(err);
+      state.fetchError = err;
+      renderFetchError(err);
     } finally {
       schedule();
     }
   }
 
+  function renderFetchError(err) {
+    const msg = err && err.message ? err.message : '网络异常';
+    setGlobalPill('error', '行情连接失败');
+    $('modeLabel').textContent = STATIC_MODE ? '静态版 · 行情直连失败' : '本机服务连接失败';
+    showBanner(`行情获取失败：${esc(msg)}。页面未使用任何模拟数据，将自动重试。`, 'error');
+    for (const refs of state.panels.values()) {
+      refs.f.statusPill.className = 'pill mini pill-error';
+      refs.f.statusLabel.textContent = '连接失败';
+      refs.f.warn.classList.remove('hidden');
+      refs.f.warn.textContent = '行情请求失败，正在自动重试';
+      refs.f.chartEmpty.classList.remove('hidden');
+      refs.f.chartEmpty.textContent = '行情连接中断';
+      refs.f.tip.classList.add('hidden');
+    }
+  }
+
   // ---------- 初始化 ----------
   function init() {
-    const saved = readSettings();
-    applySettingsToInputs(saved);
+    buildPanels();
+    buildSettingsInputs();
+    updateAlertBtn();
+
+    // 第一次打开若参数来自旧版，写回 v2，后续不再重复迁移
+    saveSettings();
+
+    $('alertBtn').addEventListener('click', toggleAlerts);
 
     $('settingsForm').addEventListener('submit', (e) => {
       e.preventDefault();
       const next = settingsFromInputs();
-      if (next.lot !== '' && (!/^\d+$/.test(next.lot) || Number(next.lot) % 100 !== 0)) {
-        $('settingsMsg').textContent = '做T股数需为 100 的整数倍';
+      const problem = validateSettings(next);
+      const msg = $('settingsMsg');
+      if (problem) {
+        msg.textContent = problem;
         return;
       }
-      for (const [key, label] of [['position', '持仓股数'], ['cost', '成本价'], ['commRate', '佣金费率'], ['minComm', '最低佣金']]) {
-        if (next[key] !== '' && !(Number(next[key]) >= 0)) {
-          $('settingsMsg').textContent = `${label}需为不小于 0 的数字`;
-          return;
-        }
-      }
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      $('settingsMsg').textContent = '已保存';
+      settings = next;
+      saveSettings();
+      msg.textContent = '已保存，正在刷新';
       setTimeout(() => {
-        if ($('settingsMsg').textContent === '已保存') $('settingsMsg').textContent = '';
+        if (msg.textContent === '已保存，正在刷新') msg.textContent = '';
       }, 2500);
       fetchSnapshot();
     });
 
-    bindChartHover();
     if (window.ResizeObserver) {
       let raf = null;
       const ro = new ResizeObserver(() => {
         if (raf) cancelAnimationFrame(raf);
         raf = requestAnimationFrame(() => {
-          if (state.lastGood) renderChart(state.lastGood);
+          for (const refs of state.panels.values()) {
+            if (refs.lastItem?.ok) drawChart(refs);
+          }
         });
       });
-      ro.observe(document.querySelector('.chart-wrap'));
+      for (const refs of state.panels.values()) ro.observe(refs.f.chart.parentElement);
     } else {
-      window.addEventListener('resize', () => state.lastGood && renderChart(state.lastGood));
+      window.addEventListener('resize', () => {
+        for (const refs of state.panels.values()) if (refs.lastItem?.ok) drawChart(refs);
+      });
     }
 
     document.addEventListener('visibilitychange', () => {

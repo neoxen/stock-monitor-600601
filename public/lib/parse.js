@@ -1,8 +1,7 @@
 // 公开行情接口返回解析（纯函数，浏览器与 Node 共用，无 Buffer 依赖）
+// 支持沪市 600601 与深市 002475，按返回里的证券代码定位对应行
 
 import { round2 } from './signal.js';
-
-const CODE = '600601';
 
 const num = (v) => {
   const n = Number(v);
@@ -15,12 +14,22 @@ function fmtDateTime(raw) {
   return `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)} ${raw.slice(8, 10)}:${raw.slice(10, 12)}:${raw.slice(12, 14)}`;
 }
 
+function marketOfCode(code) {
+  return String(code).startsWith('6') ? 'sh' : 'sz';
+}
+
 // ---------- 实时报价 ----------
 
-export function parseTencentQuote(text) {
-  const m = text.match(/v_sh600601="([^"]*)"/);
-  if (!m) throw new Error('腾讯行情返回格式异常');
-  const a = m[1].split('~');
+export function parseTencentQuote(text, expectedCode) {
+  const matches = [...text.matchAll(/v_(\w+)="([^"]*)"/g)];
+  if (matches.length === 0) throw new Error('腾讯行情返回格式异常');
+  const match =
+    (expectedCode && matches.find((m) => m[1].slice(2) === String(expectedCode))) || (!expectedCode ? matches[0] : null);
+  if (!match) throw new Error(`腾讯行情未返回 ${expectedCode}`);
+  const symbol = match[1];
+  const market = symbol.slice(0, 2) === 'sh' ? 'sh' : 'sz';
+  const code = symbol.slice(2);
+  const a = match[2].split('~');
   if (a.length < 52) throw new Error('腾讯行情字段不足');
   const price = num(a[3]);
   const preClose = num(a[4]);
@@ -37,9 +46,10 @@ export function parseTencentQuote(text) {
   }
   const avgPrice = num(a[51]) || (volumeHands > 0 ? amount / (volumeHands * 100) : 0);
   return {
-    code: CODE,
-    market: 'sh',
-    name: a[1] || '方正科技',
+    code,
+    symbol,
+    market,
+    name: a[1] || getStockName(code),
     price,
     preClose,
     open: num(a[5]),
@@ -67,6 +77,8 @@ export function parseEastmoneyQuote(json) {
   const d = json?.data;
   if (!d || !d.f57) throw new Error('东财行情无数据');
   const scale = 100; // 价格为分为单位
+  const code = String(d.f57);
+  const market = marketOfCode(code);
   const price = num(d.f43) / scale;
   const preClose = num(d.f60) / scale;
   if (!(price > 0) || !(preClose > 0)) throw new Error('东财行情无有效价格');
@@ -77,9 +89,10 @@ export function parseEastmoneyQuote(json) {
   // f86 是交易所行情时间戳（秒），转北京时间
   const dt = ts ? new Date((ts + 8 * 3600) * 1000).toISOString().replace('T', ' ').slice(0, 19) : '';
   return {
-    code: CODE,
-    market: 'sh',
-    name: d.f58 || '方正科技',
+    code,
+    symbol: `${market}${code}`,
+    market,
+    name: d.f58 || getStockName(code),
     price,
     preClose,
     open: num(d.f46) / scale,
@@ -103,10 +116,16 @@ export function parseEastmoneyQuote(json) {
   };
 }
 
-export function parseSinaQuote(text) {
-  const m = text.match(/hq_str_sh600601="([^"]*)"/);
-  if (!m) throw new Error('新浪行情返回格式异常');
-  const a = m[1].split(',');
+export function parseSinaQuote(text, expectedCode) {
+  const matches = [...text.matchAll(/hq_str_(\w+)="([^"]*)"/g)];
+  if (matches.length === 0) throw new Error('新浪行情返回格式异常');
+  const match =
+    (expectedCode && matches.find((m) => m[1].slice(2) === String(expectedCode))) || (!expectedCode ? matches[0] : null);
+  if (!match) throw new Error(`新浪行情未返回 ${expectedCode}`);
+  const symbol = match[1];
+  const market = symbol.slice(0, 2) === 'sh' ? 'sh' : 'sz';
+  const code = symbol.slice(2);
+  const a = match[2].split(',');
   if (a.length < 32) throw new Error('新浪行情字段不足');
   const price = num(a[3]);
   const preClose = num(a[2]);
@@ -115,9 +134,10 @@ export function parseSinaQuote(text) {
   const amount = num(a[9]);
   const dt = `${a[30]} ${a[31]}`;
   return {
-    code: CODE,
-    market: 'sh',
-    name: a[0] || '方正科技',
+    code,
+    symbol,
+    market,
+    name: a[0] || getStockName(code),
     price,
     preClose,
     open: num(a[1]),
@@ -146,6 +166,8 @@ export function parseSinaQuote(text) {
 export function parseEastmoneyTrends(json) {
   const d = json?.data;
   if (!d || !Array.isArray(d.trends) || d.trends.length === 0) throw new Error('东财分时无数据');
+  const code = d.code ? String(d.code) : '';
+  const market = marketOfCode(code);
   const raw = d.trends.map((line) => {
     const [ts, open, close, high, low, vol, amount, avg] = line.split(',');
     return {
@@ -167,6 +189,8 @@ export function parseEastmoneyTrends(json) {
   );
   if (series.length === 0) throw new Error('东财分时无连续竞价数据');
   return {
+    code,
+    symbol: `${market}${code}`,
     date,
     preClose: num(d.preClose),
     series,
@@ -174,11 +198,16 @@ export function parseEastmoneyTrends(json) {
   };
 }
 
-export function parseTencentMinute(json) {
-  const node = json?.data?.sh600601;
+export function parseTencentMinute(json, expectedSymbol) {
+  const data = json?.data || {};
+  const symbol =
+    (expectedSymbol && data[expectedSymbol] ? expectedSymbol : null) || Object.keys(data).find((k) => /^(sh|sz)\d{6}$/.test(k));
+  if (!symbol) throw new Error('腾讯分时无数据');
+  const node = data[symbol];
   const rawDate = node?.data?.date;
   const rows = node?.data?.data;
   if (!rawDate || !Array.isArray(rows) || rows.length === 0) throw new Error('腾讯分时无数据');
+  const code = symbol.slice(2);
   const date = `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}`;
   const series = [];
   let prevVol = 0;
@@ -210,6 +239,11 @@ export function parseTencentMinute(json) {
     });
   }
   if (series.length === 0) throw new Error('腾讯分时无有效数据');
-  const preClose = num(node?.qt?.sh600601?.[4]);
-  return { date, preClose, series, source: '腾讯分时' };
+  const preClose = num(node?.qt?.[symbol]?.[4]);
+  return { code, symbol, date, preClose, series, source: '腾讯分时' };
+}
+
+function getStockName(code) {
+  // 避免与 stocks.js 循环依赖，简单的名称兜底
+  return code === '600601' ? '方正科技' : code === '002475' ? '立讯精密' : code;
 }

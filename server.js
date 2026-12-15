@@ -1,4 +1,4 @@
-// 方正科技（600601）本地盯盘服务：静态页面 + 行情代理 + 做T参考信号
+// 方正科技（600601）+ 立讯精密（002475）本地盯盘服务：静态页面 + 行情代理 + 做T参考信号
 // 启动：node server.js   默认 http://127.0.0.1:5178
 
 import http from 'node:http';
@@ -8,11 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { fetchQuote, fetchIntraday, createCache } from './lib/upstream.js';
 import { getMarketStatus, shanghaiParts } from './public/lib/market.js';
 import { evaluate } from './public/lib/signal.js';
+import { STOCKS, getStock } from './public/lib/stocks.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const PORT = Number(process.env.PORT || 5178);
 const HOST = process.env.HOST || '127.0.0.1';
+const SUPPORTED = new Set(STOCKS.map((s) => s.code));
 
 const cached = createCache();
 
@@ -27,88 +29,150 @@ const MIME = {
 };
 
 function sendJson(res, status, payload) {
-  const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
   });
-  res.end(body);
+  res.end(JSON.stringify(payload));
 }
 
-function numberParam(searchParams, name) {
-  const v = searchParams.get(name);
+function numberOrUndefined(v) {
   if (v == null || v === '') return undefined;
   const n = Number(v);
   return Number.isFinite(n) ? n : undefined;
 }
 
-async function handleSnapshot(url, res) {
-  const sp = url.searchParams;
-  const fetchedAt = new Date();
-  const warnings = [];
+async function readJsonBody(req) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 64 * 1024) throw new Error('请求体过大');
+    chunks.push(chunk);
+  }
+  if (chunks.length === 0) return {};
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
 
+function normalizeRequest(raw) {
+  const list = Array.isArray(raw.stocks) ? raw.stocks : [];
+  const requested = [];
+  const seen = new Set();
+  for (const item of list) {
+    const code = String(item?.code || '');
+    if (!SUPPORTED.has(code) || seen.has(code)) continue;
+    seen.add(code);
+    requested.push({
+      code,
+      rawConfig: {
+        lotSize: numberOrUndefined(item.lotSize),
+        position: numberOrUndefined(item.position),
+        costPrice: numberOrUndefined(item.costPrice),
+      },
+    });
+  }
+  if (requested.length === 0) {
+    for (const stock of STOCKS) requested.push({ code: stock.code, rawConfig: {} });
+  }
+  return {
+    requested,
+    globalConfig: {
+      commissionRate: numberOrUndefined(raw.commissionRate),
+      minCommission: numberOrUndefined(raw.minCommission),
+    },
+  };
+}
+
+async function buildStockResult(code, rawConfig, globalConfig, nowParts) {
+  const stock = getStock(code);
+  const warnings = [];
   let quote;
   try {
-    quote = await cached('quote', 1500, fetchQuote);
+    quote = await cached(`quote:${code}`, 1500, () => fetchQuote(code));
   } catch (e) {
-    sendJson(res, 502, {
+    return {
+      code,
+      symbol: stock.symbol,
+      name: stock.name,
       ok: false,
       error: e.message || '实时行情获取失败',
-      fetchedAt: fetchedAt.toISOString(),
-      fetchedAtShanghai: shanghaiParts(fetchedAt).time,
-    });
-    return;
+    };
   }
 
   let intraday = null;
   try {
-    intraday = await cached('intraday', 8000, fetchIntraday);
+    intraday = await cached(`intraday:${code}`, 8000, () => fetchIntraday(code));
   } catch (e) {
     warnings.push(e.message || '分时数据获取失败');
   }
-
-  // 行情日期与分时日期不一致时丢弃分时（例如节假日/跨日盘前）
   if (intraday && intraday.date !== quote.dataDate) {
     warnings.push(`分时日期（${intraday.date}）与实时行情日期（${quote.dataDate}）不一致，暂不使用旧分时`);
     intraday = null;
   }
 
-  const now = shanghaiParts(fetchedAt);
   const status = getMarketStatus({
     quoteDate: quote.dataDate,
     quoteTime: quote.dataTime.slice(11),
-    now: fetchedAt,
+    now: new Date(),
   });
-
-  const commRateRaw = numberParam(sp, 'commRate'); // 万分之几，如 2.5
-  const rawConfig = {
-    lotSize: numberParam(sp, 'lot'),
-    position: numberParam(sp, 'position'),
-    costPrice: numberParam(sp, 'cost'),
-    commissionRate: commRateRaw == null ? undefined : commRateRaw / 10000,
-    minCommission: numberParam(sp, 'minComm'),
-  };
 
   const evaluation = evaluate({
     quote,
     intraday,
     status,
-    rawConfig,
-    now: { date: now.date, time: now.time },
+    rawConfig: { ...rawConfig, ...globalConfig },
+    now: { date: nowParts.date, time: nowParts.time },
   });
 
-  sendJson(res, 200, {
+  return {
+    code,
+    symbol: stock.symbol,
+    name: quote.name || stock.name,
     ok: true,
-    fetchedAt: fetchedAt.toISOString(),
-    fetchedAtShanghai: `${now.date} ${now.time}`,
-    nowShanghai: { date: now.date, time: now.time },
     warnings,
     quote,
     intraday: intraday
       ? { date: intraday.date, preClose: intraday.preClose, source: intraday.source, series: intraday.series }
       : null,
     evaluation,
-  });
+  };
+}
+
+async function handleSnapshot(req, res, url) {
+  const fetchedAt = new Date();
+  const nowParts = shanghaiParts(fetchedAt);
+  let raw = {};
+  try {
+    if (req.method === 'POST') {
+      raw = await readJsonBody(req);
+    } else {
+      const codes = (url.searchParams.get('codes') || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      raw = { stocks: codes.map((code) => ({ code })) };
+    }
+  } catch (e) {
+    sendJson(res, 400, { ok: false, error: `请求参数错误：${e.message}` });
+    return;
+  }
+
+  const { requested, globalConfig } = normalizeRequest(raw);
+  const stocks = await Promise.all(
+    requested.map((item) => buildStockResult(item.code, item.rawConfig, globalConfig, nowParts))
+  );
+
+  const anyOk = stocks.some((s) => s.ok);
+  const payload = {
+    ok: anyOk,
+    mode: 'server',
+    fetchedAt: fetchedAt.toISOString(),
+    fetchedAtShanghai: `${nowParts.date} ${nowParts.time}`,
+    nowShanghai: { date: nowParts.date, time: nowParts.time },
+    stocks,
+  };
+  if (!anyOk) payload.error = '所有股票的实时行情都获取失败，请检查网络后重试';
+  sendJson(res, 200, payload);
 }
 
 async function serveStatic(pathname, res) {
@@ -144,11 +208,11 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     if (url.pathname === '/api/snapshot') {
-      if (req.method !== 'GET') {
+      if (req.method !== 'GET' && req.method !== 'POST') {
         sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
         return;
       }
-      await handleSnapshot(url, res);
+      await handleSnapshot(req, res, url);
       return;
     }
     if (url.pathname.startsWith('/api/')) {
@@ -164,6 +228,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`方正科技（600601）盯盘页面已启动：http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
+  console.log(`双股盯盘页面已启动：http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
+  console.log(`盯盘标的：${STOCKS.map((s) => `${s.name}(${s.code})`).join('、')}`);
   console.log('按 Ctrl+C 停止服务');
 });
