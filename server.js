@@ -1,4 +1,4 @@
-// 方正科技（600601）+ 立讯精密（002475）本地盯盘服务：静态页面 + 行情代理 + 做T参考信号
+// 可配置股票代码的做T盯盘本地服务：静态页面 + 行情代理 + 做T参考信号
 // 启动：node server.js   默认 http://127.0.0.1:5178
 
 import http from 'node:http';
@@ -8,13 +8,12 @@ import { fileURLToPath } from 'node:url';
 import { fetchQuote, fetchIntraday, createCache } from './lib/upstream.js';
 import { getMarketStatus, shanghaiParts } from './public/lib/market.js';
 import { evaluate } from './public/lib/signal.js';
-import { STOCKS, getStock } from './public/lib/stocks.js';
+import { DEFAULT_CODES, MAX_STOCKS, resolveStock, normalizeCode } from './public/lib/stocks.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const PORT = Number(process.env.PORT || 5178);
 const HOST = process.env.HOST || '127.0.0.1';
-const SUPPORTED = new Set(STOCKS.map((s) => s.code));
 
 const cached = createCache();
 
@@ -59,9 +58,15 @@ function normalizeRequest(raw) {
   const requested = [];
   const seen = new Set();
   for (const item of list) {
-    const code = String(item?.code || '');
-    if (!SUPPORTED.has(code) || seen.has(code)) continue;
+    const code = normalizeCode(item?.code);
+    if (seen.has(code)) continue;
     seen.add(code);
+    const stock = resolveStock(code);
+    if (!stock) {
+      requested.push({ code: code || String(item?.code || ''), invalid: true });
+      continue;
+    }
+    if (requested.filter((x) => !x.invalid).length >= MAX_STOCKS) continue;
     requested.push({
       code,
       rawConfig: {
@@ -72,7 +77,7 @@ function normalizeRequest(raw) {
     });
   }
   if (requested.length === 0) {
-    for (const stock of STOCKS) requested.push({ code: stock.code, rawConfig: {} });
+    for (const code of DEFAULT_CODES) requested.push({ code, rawConfig: {} });
   }
   return {
     requested,
@@ -83,8 +88,17 @@ function normalizeRequest(raw) {
   };
 }
 
-async function buildStockResult(code, rawConfig, globalConfig, nowParts) {
-  const stock = getStock(code);
+async function buildStockResult(code, rawConfig, globalConfig, nowParts, invalid = false) {
+  const stock = invalid ? null : resolveStock(code);
+  if (!stock) {
+    return {
+      code,
+      symbol: '',
+      name: code,
+      ok: false,
+      error: `不支持的股票代码：${code || '（空）'}（仅支持沪深 A 股 6 位代码）`,
+    };
+  }
   const warnings = [];
   let quote;
   try {
@@ -159,7 +173,7 @@ async function handleSnapshot(req, res, url) {
 
   const { requested, globalConfig } = normalizeRequest(raw);
   const stocks = await Promise.all(
-    requested.map((item) => buildStockResult(item.code, item.rawConfig, globalConfig, nowParts))
+    requested.map((item) => buildStockResult(item.code, item.rawConfig || {}, globalConfig, nowParts, item.invalid))
   );
 
   const anyOk = stocks.some((s) => s.ok);
@@ -228,7 +242,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`双股盯盘页面已启动：http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
-  console.log(`盯盘标的：${STOCKS.map((s) => `${s.name}(${s.code})`).join('、')}`);
+  console.log(`盯盘页面已启动：http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
+  console.log(`默认盯盘标的：${DEFAULT_CODES.join('、')}；实际盯盘股票由页面配置（添加/删除代码或网址加 ?codes=600519,300750）决定`);
   console.log('按 Ctrl+C 停止服务');
 });

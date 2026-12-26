@@ -1,14 +1,21 @@
-/* 双股做T盯盘前端：方正科技 600601 + 立讯精密 002475 */
+/* 可配置股票代码的做T盯盘前端：默认 600601 + 002475，其余代码由用户配置 */
 import { buildStaticSnapshot } from './live-data.js';
-import { STOCKS } from './lib/stocks.js';
+import {
+  DEFAULT_CODES,
+  MAX_STOCKS,
+  resolveStock,
+  parseCodeList,
+  describeInvalidCode,
+} from './lib/stocks.js';
 
 (function () {
   'use strict';
 
-  const STORAGE_KEY = 'dt600601.settings.v2';
+  const STORAGE_KEY = 'dt600601.settings.v3';
+  const LEGACY_V2_KEY = 'dt600601.settings.v2';
   const LEGACY_KEY = 'dt600601.settings.v1';
   const ALERTS_SEEN_KEY = 'dt600601.alerts.seen.v1';
-  const BASE_TITLE = document.title;
+  let BASE_TITLE = document.title;
 
   const params = new URLSearchParams(location.search);
   // GitHub Pages / 任何纯静态托管：没有 Node 服务，由浏览器直接取行情。
@@ -27,6 +34,9 @@ import { STOCKS } from './lib/stocks.js';
     audioCtx: null,
     titleTimer: null,
     panels: new Map(), // code -> 元素引用
+    draftCodes: [], // 设置表单里正在编辑的盯盘股票列表（点保存后才生效）
+    names: new Map(), // code -> 行情返回的股票名称
+    ro: null,
   };
   let settings = readSettings();
 
@@ -63,21 +73,35 @@ import { STOCKS } from './lib/stocks.js';
     return { lot: '', position: '', cost: '' };
   }
 
+  function normalizeCodes(list) {
+    const out = [];
+    for (const item of Array.isArray(list) ? list : []) {
+      const c = String(item ?? '').trim();
+      if (resolveStock(c) && !out.includes(c) && out.length < MAX_STOCKS) out.push(c);
+    }
+    return out.length ? out : [...DEFAULT_CODES];
+  }
+
   function normalizeSettings(raw = {}) {
     const out = {
       commRate: str(raw.commRate) || '2.5',
       minComm: str(raw.minComm) || '5',
       sound: raw.sound !== false,
       alertsOn: raw.alertsOn === true,
+      codes: normalizeCodes(raw.codes),
       stocks: {},
     };
-    for (const stock of STOCKS) {
-      const s = raw.stocks?.[stock.code] || {};
-      out.stocks[stock.code] = {
-        lot: str(s.lot),
-        position: str(s.position),
-        cost: str(s.cost),
+    // 保留所有历史填写过的股票参数（包括暂时移除出盯盘列表的股票），重新加回来不用重填
+    for (const [code, s] of Object.entries(raw.stocks && typeof raw.stocks === 'object' ? raw.stocks : {})) {
+      if (!resolveStock(code)) continue;
+      out.stocks[code] = {
+        lot: str(s?.lot),
+        position: str(s?.position),
+        cost: str(s?.cost),
       };
+    }
+    for (const code of out.codes) {
+      if (!out.stocks[code]) out.stocks[code] = emptyStockSettings();
     }
     return out;
   }
@@ -89,6 +113,17 @@ import { STOCKS } from './lib/stocks.js';
       if (raw) saved = JSON.parse(raw);
     } catch {
       saved = null;
+    }
+    if (!saved) {
+      try {
+        const v2Raw = localStorage.getItem(LEGACY_V2_KEY);
+        if (v2Raw) {
+          // v2 双股版：股票列表固定为 600601 + 002475，参数原样带入 v3
+          saved = JSON.parse(v2Raw);
+        }
+      } catch {
+        saved = null;
+      }
     }
     if (!saved) {
       try {
@@ -148,14 +183,16 @@ import { STOCKS } from './lib/stocks.js';
   }
 
   // ---------- 面板骨架 ----------
-  function buildPanels() {
+  function buildPanels(codes) {
     const grid = $('stockGrid');
-    grid.innerHTML = STOCKS.map(
-      (stock) => `
+    grid.dataset.count = String(codes.length);
+    grid.innerHTML = codes.map((code) => {
+      const stock = resolveStock(code) || { code, name: code, board: '' };
+      return `
       <article class="stock-panel" data-panel="${stock.code}">
         <div class="panel-head">
           <div>
-            <h2 class="stock-name">${esc(stock.name)}<span class="code">${stock.code}</span></h2>
+            <h2 class="stock-name"><span data-f="name">${esc(state.names.get(stock.code) || '…')}</span><span class="code">${stock.code}</span></h2>
             <div class="panel-sub">
               <span class="board-tag">${esc(stock.board)}</span>
               <span class="pill mini" data-f="statusPill"><i class="dot"></i><span data-f="statusLabel">加载中</span></span>
@@ -185,27 +222,29 @@ import { STOCKS } from './lib/stocks.js';
           <div class="signals-list" data-f="signals"></div>
           <p class="signals-note" data-f="signalsNote"></p>
         </details>
-      </article>`
-    ).join('');
+      </article>`;
+    }).join('');
 
     state.panels.clear();
-    for (const stock of STOCKS) {
-      const panel = grid.querySelector(`[data-panel="${stock.code}"]`);
+    for (const code of codes) {
+      const panel = grid.querySelector(`[data-panel="${code}"]`);
+      if (!panel) continue;
       const f = {};
       panel.querySelectorAll('[data-f]').forEach((el) => {
         f[el.dataset.f] = el;
       });
-      const refs = { stock, panel, f, lastItem: null, chart: null };
+      const refs = { stock: resolveStock(code) || { code, name: code }, panel, f, lastItem: null, chart: null };
       bindChartHover(refs);
-      state.panels.set(stock.code, refs);
+      state.panels.set(code, refs);
+      if (state.ro) state.ro.observe(f.chart.parentElement);
     }
   }
 
-  function buildSettingsInputs() {
-    $('stockSettings').innerHTML = STOCKS.map(
-      (stock) => `
-      <div class="stock-setting" data-setting="${stock.code}">
-        <h3>${esc(stock.name)}<span>${stock.code}</span></h3>
+  function stockSettingHtml(code) {
+    const name = state.names.get(code);
+    return `
+      <div class="stock-setting" data-setting="${code}">
+        <h3>${name ? esc(name) : ''}<span>${code}</span></h3>
         <div class="fields">
           <label class="field">
             <span>每次做T股数<em>必填</em></span>
@@ -221,40 +260,62 @@ import { STOCKS } from './lib/stocks.js';
           </label>
         </div>
         <p class="fee-hint" data-f-hint="fee">填写股数后显示每次做T的往返费用</p>
-      </div>`
-    ).join('');
-    applySettingsToInputs();
+      </div>`;
   }
 
-  function applySettingsToInputs() {
-    $('inCommRate').value = settings.commRate;
-    $('inMinComm').value = settings.minComm;
-    $('inSound').checked = settings.sound;
-    for (const stock of STOCKS) {
-      const box = document.querySelector(`[data-setting="${stock.code}"]`);
+  function renderCodeChips() {
+    const el = $('codeChips');
+    if (!el) return;
+    const onlyOne = state.draftCodes.length <= 1;
+    el.innerHTML = state.draftCodes
+      .map((code) => {
+        const name = state.names.get(code);
+        return `<span class="code-chip">${name ? `<b>${esc(name)}</b>` : ''}${code}<button type="button" data-remove="${code}" aria-label="移除 ${code}" title="${
+          onlyOne ? '至少保留一只盯盘股票' : '从盯盘列表移除'
+        }" ${onlyOne ? 'disabled' : ''}>×</button></span>`;
+      })
+      .join('');
+  }
+
+  // 把一份设置填入整个表单（费率、股票列表、各股票参数）
+  function fillSettingsForm(s) {
+    $('inCommRate').value = s.commRate;
+    $('inMinComm').value = s.minComm;
+    $('inSound').checked = s.sound;
+    state.draftCodes = [...s.codes];
+    renderCodeChips();
+    $('stockSettings').innerHTML = state.draftCodes.map(stockSettingHtml).join('');
+    for (const code of state.draftCodes) {
+      const box = document.querySelector(`[data-setting="${code}"]`);
       if (!box) continue;
-      const s = settings.stocks[stock.code] || emptyStockSettings();
+      const one = s.stocks[code] || emptyStockSettings();
       box.querySelectorAll('[data-k]').forEach((input) => {
-        input.value = s[input.dataset.k] ?? '';
+        input.value = one[input.dataset.k] ?? '';
       });
     }
   }
 
+  function buildSettingsInputs() {
+    fillSettingsForm(settings);
+  }
+
+  // 从表单读出当前设置（含正在编辑的盯盘列表与各股票参数）
   function settingsFromInputs() {
     const next = normalizeSettings(settings);
     next.commRate = $('inCommRate').value.trim();
     next.minComm = $('inMinComm').value.trim();
     next.sound = $('inSound').checked;
     next.alertsOn = settings.alertsOn;
-    for (const stock of STOCKS) {
-      const box = document.querySelector(`[data-setting="${stock.code}"]`);
-      const s = emptyStockSettings();
+    next.codes = [...state.draftCodes];
+    for (const code of state.draftCodes) {
+      const box = document.querySelector(`[data-setting="${code}"]`);
+      const s = { ...emptyStockSettings(), ...(next.stocks[code] || {}) };
       if (box) {
         box.querySelectorAll('[data-k]').forEach((input) => {
           s[input.dataset.k] = input.value.trim();
         });
       }
-      next.stocks[stock.code] = s;
+      next.stocks[code] = s;
     }
     return next;
   }
@@ -263,23 +324,29 @@ import { STOCKS } from './lib/stocks.js';
     const numOk = (v) => v === '' || (Number.isFinite(Number(v)) && Number(v) >= 0);
     if (!numOk(s.commRate) || s.commRate === '') return '佣金费率需为不小于 0 的数字';
     if (!numOk(s.minComm)) return '最低佣金需为不小于 0 的数字';
-    for (const stock of STOCKS) {
-      const v = s.stocks[stock.code];
+    if (!s.codes || s.codes.length === 0) return '至少需要一只盯盘股票';
+    if (s.codes.length > MAX_STOCKS) return `最多同时盯盘 ${MAX_STOCKS} 只股票`;
+    for (const code of s.codes) {
+      if (!resolveStock(code)) return describeInvalidCode(code);
+    }
+    for (const code of s.codes) {
+      const label = state.names.get(code) ? `${state.names.get(code)} ${code}` : code;
+      const v = s.stocks[code] || emptyStockSettings();
       if (v.lot !== '') {
         if (!/^\d+$/.test(v.lot) || Number(v.lot) % 100 !== 0 || Number(v.lot) <= 0) {
-          return `${stock.name}：每次做T股数需为 100 的正整数倍`;
+          return `${label}：每次做T股数需为 100 的正整数倍`;
         }
       }
       if (v.position !== '') {
         if (!/^\d+$/.test(v.position) || Number(v.position) <= 0) {
-          return `${stock.name}：底仓股数需为正整数`;
+          return `${label}：底仓股数需为正整数`;
         }
         if (v.lot !== '' && Number(v.lot) > Number(v.position)) {
-          return `${stock.name}：每次做T股数不能大于底仓股数（做T需要底仓）`;
+          return `${label}：每次做T股数不能大于底仓股数（做T需要底仓）`;
         }
       }
       if (v.cost !== '' && !(Number(v.cost) >= 0 && Number.isFinite(Number(v.cost)))) {
-        return `${stock.name}：成本价需为不小于 0 的数字`;
+        return `${label}：成本价需为不小于 0 的数字`;
       }
     }
     return null;
@@ -315,7 +382,7 @@ import { STOCKS } from './lib/stocks.js';
       return;
     }
     const trading = okItems.filter((x) => x.evaluation?.tradable);
-    if (trading.length === items.length) setGlobalPill('trading', '交易中 · 双股监测');
+    if (trading.length === items.length) setGlobalPill('trading', `交易中 · ${items.length} 只监测`);
     else if (trading.length > 0) setGlobalPill('trading', `部分交易中（${trading.length}/${items.length}）`);
     else {
       const first = okItems[0].evaluation || {};
@@ -345,9 +412,11 @@ import { STOCKS } from './lib/stocks.js';
     }
 
     for (const item of items) {
+      if (item.ok && item.name && item.name !== item.code) state.names.set(item.code, item.name);
       const refs = state.panels.get(item.code);
       if (refs) renderPanel(refs, item);
     }
+    refreshStockNames();
     renderGlobalStatus(data);
     updateFeeHints();
     fireAlerts(data);
@@ -360,6 +429,7 @@ import { STOCKS } from './lib/stocks.js';
 
     if (!item.ok) {
       panel.classList.add('has-error');
+      f.name.textContent = item.name || item.code;
       f.statusPill.className = 'pill mini pill-error';
       f.statusLabel.textContent = '行情异常';
       f.price.textContent = '--';
@@ -390,6 +460,7 @@ import { STOCKS } from './lib/stocks.js';
     }
 
     const { quote, evaluation: ev } = item;
+    f.name.textContent = item.name || item.code;
     f.statusPill.className = `pill mini pill-${ev.tradable ? 'trading' : ev.status === 'stale' ? 'stale' : ev.status}`;
     f.statusLabel.textContent = ev.statusLabel || '--';
     f.statusPill.title = ev.statusDetail || '';
@@ -561,12 +632,29 @@ import { STOCKS } from './lib/stocks.js';
       .join('');
   }
 
+  function refreshStockNames() {
+    const items = state.data?.stocks || [];
+    if (items.length) {
+      const line = items.map((x) => `${x.name || x.code} ${x.code}`).join(' · ');
+      $('subTitle').textContent = line;
+      BASE_TITLE = `做T盯盘 · ${line}`;
+      if (!state.titleTimer) document.title = BASE_TITLE;
+    }
+    renderCodeChips();
+    for (const code of state.draftCodes) {
+      const box = document.querySelector(`[data-setting="${code}"]`);
+      const h3 = box?.querySelector('h3');
+      const name = state.names.get(code);
+      if (h3 && name && h3.textContent !== `${name}${code}`) h3.innerHTML = `${esc(name)}<span>${code}</span>`;
+    }
+  }
+
   function updateFeeHints() {
-    for (const stock of STOCKS) {
-      const box = document.querySelector(`[data-setting="${stock.code}"]`);
+    for (const code of state.draftCodes) {
+      const box = document.querySelector(`[data-setting="${code}"]`);
       if (!box) continue;
       const hint = box.querySelector('[data-f-hint="fee"]');
-      const item = (state.data?.stocks || []).find((x) => x.code === stock.code);
+      const item = (state.data?.stocks || []).find((x) => x.code === code);
       const fee = item?.ok ? item.evaluation?.feeInfo : null;
       if (fee) {
         hint.textContent = `每次 ${fee.lotSize} 股：一买一卖约 ¥${fmt(fee.roundTripTotal)}（${fmt(fee.perShare, 4)} 元/股，约股价的 ${fmt(fee.breakEvenPct)}%），信号要求扣费后仍有 ≥0.3% 净利。`;
@@ -957,6 +1045,7 @@ import { STOCKS } from './lib/stocks.js';
     clearTimeout(state.titleTimer);
     state.titleTimer = setTimeout(() => {
       document.title = BASE_TITLE;
+      state.titleTimer = null;
     }, 30000);
   }
 
@@ -1073,10 +1162,10 @@ import { STOCKS } from './lib/stocks.js';
 
   function buildRequestBody() {
     return {
-      stocks: STOCKS.map((stock) => {
-        const s = settings.stocks[stock.code] || {};
+      stocks: settings.codes.map((code) => {
+        const s = settings.stocks[code] || {};
         return {
-          code: stock.code,
+          code,
           lotSize: s.lot === '' ? undefined : Number(s.lot),
           position: s.position === '' ? undefined : Number(s.position),
           costPrice: s.cost === '' ? undefined : Number(s.cost),
@@ -1131,15 +1220,116 @@ import { STOCKS } from './lib/stocks.js';
   }
 
   // ---------- 初始化 ----------
+  function addCodesFromInput() {
+    const input = $('inAddCode');
+    const msg = $('codeMsg');
+    const { valid, invalid } = parseCodeList(input.value);
+    if (invalid.length) {
+      msg.textContent = invalid.map(describeInvalidCode).join('；');
+      return;
+    }
+    if (!valid.length) {
+      msg.textContent = '请输入 6 位股票代码，如 600519（用逗号或空格可一次加多只）';
+      return;
+    }
+    const next = settingsFromInputs();
+    const added = [];
+    const existed = [];
+    for (const c of valid) {
+      if (state.draftCodes.includes(c)) {
+        existed.push(c);
+      } else if (state.draftCodes.length >= MAX_STOCKS) {
+        msg.textContent = `最多同时盯盘 ${MAX_STOCKS} 只股票，${c} 未添加`;
+        break;
+      } else {
+        state.draftCodes.push(c);
+        added.push(c);
+      }
+    }
+    input.value = '';
+    fillSettingsForm({ ...next, codes: [...state.draftCodes] });
+    const parts = [];
+    if (added.length) parts.push(`已添加 ${added.join('、')}`);
+    if (existed.length) parts.push(`${existed.join('、')} 已在列表中`);
+    if (added.length) parts.push('填好股数后点「保存并刷新」开始盯盘');
+    if (parts.length) msg.textContent = parts.join('；');
+  }
+
+  function removeCode(code) {
+    if (state.draftCodes.length <= 1) {
+      $('codeMsg').textContent = '至少保留一只盯盘股票';
+      return;
+    }
+    const next = settingsFromInputs();
+    const codes = state.draftCodes.filter((c) => c !== code);
+    // 移除的股票参数保留在 next.stocks 里，之后加回来不用重填
+    state.draftCodes = codes;
+    fillSettingsForm({ ...next, codes });
+    $('codeMsg').textContent = `已移除 ${code}，点「保存并刷新」生效（参数仍保留，重新加回不用重填）`;
+  }
+
+  async function copyConfigLink() {
+    const next = settingsFromInputs();
+    const msg = $('codeMsg');
+    const problem = validateSettings({ ...next, codes: state.draftCodes.length ? state.draftCodes : next.codes });
+    if (problem) {
+      msg.textContent = problem;
+      return;
+    }
+    const url = `${location.origin}${location.pathname}?codes=${state.draftCodes.join(',')}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      msg.textContent = '已复制配置链接：在其他设备打开即按这组股票盯盘（参数仍需在新设备重填）';
+    } catch {
+      msg.textContent = `复制失败，请手动复制：${url}`;
+    }
+  }
+
   function init() {
-    buildPanels();
+    // 网址带 ?codes=600519,300750 时，按网址里的股票列表盯盘并写入本机设置
+    let urlCodeNote = '';
+    const urlCodes = params.get('codes');
+    if (urlCodes != null && urlCodes.trim()) {
+      const { valid, invalid } = parseCodeList(urlCodes);
+      if (valid.length) {
+        settings = normalizeSettings({ ...settings, codes: valid.slice(0, MAX_STOCKS) });
+        saveSettings();
+      }
+      if (invalid.length) urlCodeNote = `网址里的 codes 参数有无法识别的代码已忽略：${invalid.join('、')}`;
+    }
+
+    state.ro = window.ResizeObserver
+      ? new ResizeObserver(() => {
+          if (state.raf) cancelAnimationFrame(state.raf);
+          state.raf = requestAnimationFrame(() => {
+            for (const refs of state.panels.values()) {
+              if (refs.lastItem?.ok) drawChart(refs);
+            }
+          });
+        })
+      : null;
+
+    buildPanels(settings.codes);
     buildSettingsInputs();
     updateAlertBtn();
+    if (urlCodeNote) $('codeMsg').textContent = urlCodeNote;
 
-    // 第一次打开若参数来自旧版，写回 v2，后续不再重复迁移
+    // 第一次打开若参数来自旧版，写回 v3，后续不再重复迁移
     saveSettings();
 
     $('alertBtn').addEventListener('click', toggleAlerts);
+    $('addCodeBtn').addEventListener('click', addCodesFromInput);
+    $('inAddCode').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        addCodesFromInput();
+      }
+    });
+    $('copyLinkBtn').addEventListener('click', copyConfigLink);
+    $('codeChips').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-remove]');
+      if (btn && !btn.disabled) removeCode(btn.dataset.remove);
+    });
 
     $('settingsForm').addEventListener('submit', (e) => {
       e.preventDefault();
@@ -1150,8 +1340,14 @@ import { STOCKS } from './lib/stocks.js';
         msg.textContent = problem;
         return;
       }
-      settings = next;
+      const codesChanged = next.codes.join(',') !== settings.codes.join(',');
+      settings = normalizeSettings(next);
       saveSettings();
+      if (codesChanged) {
+        buildPanels(settings.codes);
+        refreshStockNames();
+      }
+      $('codeMsg').textContent = '';
       msg.textContent = '已保存，正在刷新';
       setTimeout(() => {
         if (msg.textContent === '已保存，正在刷新') msg.textContent = '';
@@ -1159,18 +1355,7 @@ import { STOCKS } from './lib/stocks.js';
       fetchSnapshot();
     });
 
-    if (window.ResizeObserver) {
-      let raf = null;
-      const ro = new ResizeObserver(() => {
-        if (raf) cancelAnimationFrame(raf);
-        raf = requestAnimationFrame(() => {
-          for (const refs of state.panels.values()) {
-            if (refs.lastItem?.ok) drawChart(refs);
-          }
-        });
-      });
-      for (const refs of state.panels.values()) ro.observe(refs.f.chart.parentElement);
-    } else {
+    if (!state.ro) {
       window.addEventListener('resize', () => {
         for (const refs of state.panels.values()) if (refs.lastItem?.ok) drawChart(refs);
       });

@@ -1,5 +1,5 @@
 // 公开行情接口返回解析（纯函数，浏览器与 Node 共用，无 Buffer 依赖）
-// 支持沪市 600601 与深市 002475，按返回里的证券代码定位对应行
+// 支持任意沪深 A 股代码，按返回里的证券代码定位对应行
 
 import { round2 } from './signal.js';
 
@@ -244,6 +244,6 @@ export function parseTencentMinute(json, expectedSymbol) {
 }
 
 function getStockName(code) {
-  // 避免与 stocks.js 循环依赖，简单的名称兜底
-  return code === '600601' ? '方正科技' : code === '002475' ? '立讯精密' : code;
+  // 名称优先取行情返回里的字段（a[1] / d.f58 / a[0]），取不到就显示代码，避免硬编码股票名
+  return code;
 }

@@ -167,10 +167,11 @@ p { margin: 0; }
 
 .stock-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(480px, 1fr));
   gap: 16px;
   align-items: start;
 }
+.stock-grid[data-count="1"] { grid-template-columns: minmax(0, 1fr); max-width: 980px; width: 100%; margin-inline: auto; }
 
 .stock-panel {
   background: linear-gradient(180deg, var(--card-2), var(--card));
@@ -368,7 +369,48 @@ p { margin: 0; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
 .card-head h2 { font-size: 15px; letter-spacing: 0.3px; }
 
-.stock-settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.watch-list {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: rgba(0, 0, 0, 0.14);
+  margin-bottom: 12px;
+}
+.watch-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+.watch-title { font-size: 13.5px; font-weight: 700; color: var(--text); }
+.code-chips { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 8px; }
+.code-chips:empty::before { content: '尚未配置盯盘股票'; color: var(--muted); font-size: 12px; }
+.code-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 6px 4px 10px; border-radius: 999px;
+  border: 1px solid rgba(240, 185, 11, 0.35);
+  background: rgba(240, 185, 11, 0.08);
+  font-size: 12.5px; font-variant-numeric: tabular-nums; color: var(--text);
+}
+.code-chip b { color: var(--amber); font-weight: 600; }
+.code-chip button {
+  border: none; background: rgba(255, 255, 255, 0.08); color: #cfd9e6;
+  width: 18px; height: 18px; border-radius: 50%; cursor: pointer;
+  font-size: 13px; line-height: 1; padding: 0;
+}
+.code-chip button:hover:not(:disabled) { background: rgba(240, 84, 79, 0.55); color: #fff; }
+.code-chip button:disabled { opacity: 0.35; cursor: not-allowed; }
+.code-add { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.code-add input {
+  flex: 1 1 240px; min-width: 0; max-width: 340px;
+  padding: 7px 9px; border-radius: 7px; border: 1px solid var(--border);
+  background: #0e151f; color: var(--text); font-size: 13px; outline: none;
+}
+.code-add input:focus { border-color: var(--blue); }
+.btn-ghost {
+  padding: 7px 12px; border-radius: 7px; cursor: pointer;
+  border: 1px solid var(--border); background: rgba(255, 255, 255, 0.04);
+  color: #cfd9e6; font-size: 12.5px;
+}
+.btn-ghost:hover { border-color: var(--blue); color: #fff; }
+.code-msg { margin-top: 6px; min-height: 15px; display: block; }
+
+.stock-settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
 .stock-setting {
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -422,7 +464,7 @@ p { margin: 0; }
 }
 .disclaimer b { color: #e0a96d; }
 
-@media (max-width: 1180px) {
+@media (max-width: 1060px) {
   .stock-grid { grid-template-columns: minmax(0, 1fr); }
   .chart-wrap { height: 260px; }
 }

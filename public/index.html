@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>双股做T盯盘 · 方正科技 600601 + 立讯精密 002475</title>
+  <title>做T盯盘</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23151d29'/%3E%3Ctext x='32' y='44' font-size='36' font-family='Arial' font-weight='bold' text-anchor='middle' fill='%23f0b90b'%3ET%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="style.css" />
 </head>
@@ -12,8 +12,8 @@
     <div class="brand">
       <div class="brand-mark">T</div>
       <div>
-        <h1>双股做T盯盘</h1>
-        <p class="sub">方正科技 600601 · 立讯精密 002475</p>
+        <h1>做T盯盘</h1>
+        <p id="subTitle" class="sub">加载盯盘股票…</p>
       </div>
     </div>
     <div class="status-area">
@@ -38,6 +38,19 @@
         <span class="muted small">每只股票分别设置，保存在当前浏览器；换设备需重填</span>
       </div>
       <form id="settingsForm" autocomplete="off" novalidate>
+        <div class="watch-list">
+          <div class="watch-head">
+            <span class="watch-title">盯盘股票</span>
+            <span class="muted small">沪深 A 股 6 位代码（60/68/00/30 开头），最多 8 只；增删后点「保存并刷新」生效</span>
+          </div>
+          <div id="codeChips" class="code-chips"></div>
+          <div class="code-add">
+            <input id="inAddCode" type="text" inputmode="numeric" autocomplete="off" placeholder="输入股票代码，如 600519；多只用逗号分隔" />
+            <button type="button" id="addCodeBtn" class="btn-ghost">＋ 添加</button>
+            <button type="button" id="copyLinkBtn" class="btn-ghost" title="复制带当前股票列表的网址；在其他设备打开即按这组股票盯盘">复制配置链接</button>
+          </div>
+          <div id="codeMsg" class="muted small code-msg"></div>
+        </div>
         <div id="stockSettings" class="stock-settings"></div>
         <div class="fee-settings">
           <label class="field compact">
@@ -59,13 +72,13 @@
     <section class="card">
       <div class="card-head">
         <h2>信号规则（参考）</h2>
-        <span id="signalRuleNote" class="muted small">两只股票各自独立计算，互不影响</span>
+        <span id="signalRuleNote" class="muted small">每只股票各自独立计算，互不影响</span>
       </div>
       <ul class="rules">
         <li>以当日分时均价（成交额÷成交量）为中枢：价格显著低于均价且止跌企稳 → <b>低吸买点（正T）</b>；显著高于均价且滞涨回落 → <b>高抛卖点（反T）</b>。</li>
         <li>偏离阈值 1.5 倍分时波动率（σ），且到均价的价差必须覆盖一买一卖的佣金、印花税、过户费后仍有 ≥0.3% 净利，否则不发信号；每只股票按自己的做T股数计算费用。</li>
         <li>只在 9:35–11:25、13:05–14:40 生成新信号；涨停/跌停附近不发。同一时间每只股票只跟踪一个信号，止损后同方向要等价格回到均价另一侧，单方向每天最多 3 次。</li>
-        <li>做T依赖底仓（A股 T+1）：正T是先买、再卖底仓同数量；反T是先卖底仓、再买回。两只股票分别占用各自底仓。</li>
+        <li>做T依赖底仓（A股 T+1）：正T是先买、再卖底仓同数量；反T是先卖底仓、再买回。每只股票分别占用各自底仓。</li>
         <li>提醒：开启后，新信号/到目标价的止盈回补提示会弹在页面顶部、改变标题并尝试发浏览器通知；页面需保持打开，手机锁屏或浏览器限制后台时会延迟。提醒不构成投资建议。</li>
       </ul>
     </section>

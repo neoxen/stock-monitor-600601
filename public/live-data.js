@@ -4,7 +4,7 @@
 import { parseTencentQuote, parseTencentMinute } from './lib/parse.js';
 import { getMarketStatus, shanghaiParts } from './lib/market.js';
 import { evaluate } from './lib/signal.js';
-import { STOCKS, getStock } from './lib/stocks.js';
+import { DEFAULT_CODES, MAX_STOCKS, resolveStock, normalizeCode } from './lib/stocks.js';
 
 const quoteCache = new Map();
 const intradayCache = new Map();
@@ -45,7 +45,7 @@ async function cachedFetch(slot, ttlMs, fn) {
 }
 
 async function fetchStaticQuote(code) {
-  const stock = getStock(code);
+  const stock = resolveStock(code);
   if (!stock) throw new Error(`不支持的股票代码：${code}`);
   // 腾讯行情带 Access-Control-Allow-Origin: *，但响应是 GBK 编码
   const text = await fetchWithTimeout(`https://qt.gtimg.cn/q=${stock.symbol}`, { encoding: 'gbk' });
@@ -55,7 +55,7 @@ async function fetchStaticQuote(code) {
 }
 
 async function fetchStaticIntraday(code) {
-  const stock = getStock(code);
+  const stock = resolveStock(code);
   if (!stock) throw new Error(`不支持的股票代码：${code}`);
   const json = JSON.parse(await fetchWithTimeout(`https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=${stock.symbol}`));
   const intraday = parseTencentMinute(json, stock.symbol);
@@ -77,7 +77,10 @@ function toRawConfig(stockSettings = {}) {
 }
 
 async function buildStockResult(code, stockSettings, globalConfig, nowParts) {
-  const stock = getStock(code);
+  const stock = resolveStock(code);
+  if (!stock) {
+    return { code, symbol: '', name: code, ok: false, error: `不支持的股票代码：${code}（仅支持沪深 A 股 6 位代码）` };
+  }
   const warnings = [];
   let quote;
   try {
@@ -132,9 +135,16 @@ export async function buildStaticSnapshot(settings = {}) {
     commissionRate: commRate == null || commRate === '' ? undefined : Number(commRate) / 10000,
     minCommission: settings.minComm == null || settings.minComm === '' ? undefined : Number(settings.minComm),
   };
+  const rawCodes = Array.isArray(settings.codes) && settings.codes.length ? settings.codes : DEFAULT_CODES;
+  const codes = [];
+  for (const c of rawCodes) {
+    const code = normalizeCode(c);
+    if (!codes.includes(code) && codes.length < MAX_STOCKS) codes.push(code);
+  }
+  if (codes.length === 0) codes.push(...DEFAULT_CODES);
   const stocks = await Promise.all(
-    STOCKS.map((stock) =>
-      buildStockResult(stock.code, settings.stocks?.[stock.code] || {}, globalConfig, { date: now.date, time: now.time })
+    codes.map((code) =>
+      buildStockResult(code, settings.stocks?.[code] || {}, globalConfig, { date: now.date, time: now.time })
     )
   );
   const anyOk = stocks.some((s) => s.ok);
